@@ -3,15 +3,15 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
-from app.config import BotSettings, DB_PATH
+from app.config import BotSettings, DB_PATH, now_shanghai
 
 
 def _now_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
 
 
 class Database:
@@ -173,7 +173,7 @@ class Database:
             return row is not None
 
     def count_today_participated(self) -> int:
-        today_prefix = datetime.now().strftime("%Y-%m-%d")
+        today_prefix = now_shanghai().strftime("%Y-%m-%d")
         with self.connect() as conn:
             row = conn.execute(
                 """
@@ -272,7 +272,7 @@ class Database:
             )
 
     def get_due_unfollows(self, older_than_days: int, limit: int) -> list[dict[str, Any]]:
-        cutoff = (datetime.now() - timedelta(days=older_than_days)).strftime(
+        cutoff = (now_shanghai() - timedelta(days=older_than_days)).strftime(
             "%Y-%m-%d %H:%M:%S"
         )
         with self.connect() as conn:

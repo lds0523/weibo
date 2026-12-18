@@ -9,17 +9,24 @@ from typing import Any
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from app.config import BotSettings, TIMEZONE
+from app.config import BotSettings, TIMEZONE, now_shanghai
 from app.database import Database
 from app.notifier import PushDeerNotifier
-from app.parser import evaluate_post, generate_comment_text, requires_like
+from app.parser import (
+    WeiboPost,
+    evaluate_post,
+    extract_follow_targets,
+    extract_lottery_detail_urls,
+    generate_comment_text,
+    requires_like,
+)
 from app.weibo_client import RiskControlError, SessionExpiredError, WeiboWebClient
 
 logger = logging.getLogger(__name__)
 
 
 def _now_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _in_active_hours(settings: BotSettings, hour: int) -> bool:
@@ -114,6 +121,95 @@ class BotScheduler:
         ok, msg = await self.notifier.send(settings, title, body)
         self.db.add_log("INFO" if ok else "WARN", "notify", f"告警推送结果：{msg}")
 
+    async def _populate_draw_time(self, target: WeiboPost) -> None:
+        """Fetch lottery detail page to populate draw_time when lottery links exist."""
+        if target.draw_time is not None:
+            return
+        for lurl in extract_lottery_detail_urls(target)[:2]:
+            try:
+                dt = await self.client.fetch_lottery_draw_time(lurl)
+                if dt is not None:
+                    target.draw_time = dt
+                    return
+            except (SessionExpiredError, RiskControlError):
+                raise
+            except Exception as exc:
+                logger.debug("fetch lottery draw time failed (%s): %s", lurl, exc)
+
+    async def _resolve_and_follow_accounts(
+        self,
+        target: WeiboPost,
+        settings: BotSettings,
+        account_uid: str = "",
+    ) -> tuple[bool, list[str]]:
+        """Follow post author and any extra accounts required in follow context."""
+        if not settings.do_follow:
+            return False, []
+
+        did_follow = False
+        followed_labels: list[str] = []
+        followed_uids: set[str] = set()
+
+        if account_uid:
+            followed_uids.add(str(account_uid))
+
+        if target.author_uid:
+            author_uid = str(target.author_uid)
+            followed_uids.add(author_uid)
+            if not target.already_following:
+                await self.client.follow_user(author_uid)
+                did_follow = True
+                self.db.record_auto_follow(author_uid, target.author_name, target.mid)
+                followed_labels.append(
+                    f"@{target.author_name or author_uid}({author_uid})"
+                )
+                await asyncio.sleep(random.uniform(1.5, 3.5))
+
+        exclude_names = {target.author_name} if target.author_name else set()
+        extra_names = extract_follow_targets(target.text, exclude_names=exclude_names)
+        for extra_name in extra_names:
+            try:
+                extra_uid = await self.client.get_uid_by_screen_name(extra_name)
+            except (SessionExpiredError, RiskControlError):
+                raise
+            except Exception as exc:
+                self.db.add_log(
+                    "WARN",
+                    "lottery",
+                    f"解析关注账号 @{extra_name} UID 失败，跳过: {exc}",
+                )
+                continue
+
+            if not extra_uid:
+                self.db.add_log(
+                    "WARN",
+                    "lottery",
+                    f"未查到关注账号 @{extra_name} 的 UID，跳过",
+                )
+                continue
+
+            extra_uid = str(extra_uid)
+            if extra_uid in followed_uids:
+                continue
+
+            followed_uids.add(extra_uid)
+            try:
+                await self.client.follow_user(extra_uid)
+                did_follow = True
+                self.db.record_auto_follow(extra_uid, extra_name, target.mid)
+                followed_labels.append(f"@{extra_name}({extra_uid})")
+                await asyncio.sleep(random.uniform(1.5, 3.5))
+            except (SessionExpiredError, RiskControlError):
+                raise
+            except Exception as exc:
+                self.db.add_log(
+                    "WARN",
+                    "lottery",
+                    f"关注额外账号 @{extra_name} ({extra_uid}) 失败，跳过: {exc}",
+                )
+
+        return did_follow, followed_labels
+
     async def run_lottery_cycle(self, force: bool = False) -> dict[str, Any]:
         """Run one search -> filter -> participate cycle."""
         if self._lottery_lock.locked():
@@ -132,7 +228,7 @@ class BotScheduler:
                         "status": "paused",
                         "message": f"任务处于暂停状态：{state.get('pause_reason')}",
                     }
-                if not force and not _in_active_hours(settings, datetime.now().hour):
+                if not force and not _in_active_hours(settings, now_shanghai().hour):
                     return {"status": "skipped", "message": "当前不在设定的活跃时段内"}
 
                 if not self.client.has_cookies():
@@ -155,153 +251,33 @@ class BotScheduler:
                 random.shuffle(keywords)
                 processed_this_run = 0
                 skipped_this_run = 0
+                seen_skipped_this_run = 0
+                max_pages = max(1, settings.max_search_pages)
+                account_uid = str(state.get("account_uid") or "")
                 mode_label = "[演练模式]" if settings.dry_run else "[正式模式]"
                 self.db.add_log("INFO", "lottery", f"{mode_label} 开始新一轮抽奖扫描，关键词数：{len(keywords)}")
 
-                for kw in keywords:
+                def _reached_limit() -> bool:
                     if processed_this_run >= settings.max_posts_per_run:
-                        break
+                        return True
                     if not settings.dry_run and (today_count + processed_this_run) >= settings.daily_limit:
+                        return True
+                    return False
+
+                for kw_idx, kw in enumerate(keywords):
+                    if _reached_limit():
                         break
 
-                    try:
-                        candidates = await self.client.search_posts(
-                            kw, page=1, max_age_hours=settings.max_post_age_hours
-                        )
-                    except SessionExpiredError as exc:
-                        await self._handle_critical_error(
-                            settings, is_session_expired=True, reason=str(exc)
-                        )
-                        return {"status": "paused", "message": str(exc)}
-                    except RiskControlError as exc:
-                        await self._handle_critical_error(
-                            settings, is_session_expired=False, reason=str(exc)
-                        )
-                        return {"status": "paused", "message": str(exc)}
-                    except Exception as exc:
-                        self.db.add_log("WARN", "lottery", f"搜索关键词 [{kw}] 失败: {exc}")
-                        continue
-
-                    for post in candidates:
-                        if processed_this_run >= settings.max_posts_per_run:
+                    for page in range(1, max_pages + 1):
+                        if _reached_limit():
                             break
-                        if not settings.dry_run and (today_count + processed_this_run) >= settings.daily_limit:
-                            break
-                        if self.db.is_post_seen(post.mid):
-                            continue
 
-                        # Fetch full untruncated post detail when possible
-                        detail = None
+                        if page > 1:
+                            await asyncio.sleep(random.uniform(1.5, 3.0))
+
                         try:
-                            detail = await self.client.fetch_post_detail(post.mblogid or post.mid)
-                        except SessionExpiredError as exc:
-                            await self._handle_critical_error(
-                                settings, is_session_expired=True, reason=str(exc)
-                            )
-                            return {"status": "paused", "message": str(exc)}
-                        except RiskControlError as exc:
-                            await self._handle_critical_error(
-                                settings, is_session_expired=False, reason=str(exc)
-                            )
-                            return {"status": "paused", "message": str(exc)}
-                        except Exception:
-                            detail = None
-
-                        target = detail or post
-                        # Preserve lottery card flag if either search card or detail saw it
-                        target.has_lottery_card = target.has_lottery_card or post.has_lottery_card
-
-                        ok, reason = evaluate_post(target, settings)
-                        if not ok:
-                            skipped_this_run += 1
-                            self.db.record_post(
-                                mid=target.mid,
-                                mblogid=target.mblogid,
-                                author_uid=target.author_uid,
-                                author_name=target.author_name,
-                                post_url=target.post_url,
-                                text_snippet=target.text,
-                                status="skipped",
-                                reason=reason,
-                            )
-                            continue
-
-                        comment_text = generate_comment_text(target.text, settings)
-                        need_like = requires_like(target.text, settings)
-
-                        if settings.dry_run:
-                            processed_this_run += 1
-                            self.db.record_post(
-                                mid=target.mid,
-                                mblogid=target.mblogid,
-                                author_uid=target.author_uid,
-                                author_name=target.author_name,
-                                post_url=target.post_url,
-                                text_snippet=target.text,
-                                comment_text=comment_text,
-                                did_repost=False,
-                                did_comment=False,
-                                did_follow=False,
-                                did_like=False,
-                                status="dry_run",
-                                reason=f"演练模式命中（未实际发送，需点赞={need_like}）",
-                            )
-                            self.db.add_log(
-                                "INFO",
-                                "lottery",
-                                f"[演练命中] @{target.author_name} ({target.mid}) | 需点赞={need_like} | 拟发文案: {comment_text}",
-                            )
-                            await asyncio.sleep(random.uniform(1.0, 2.0))
-                            continue
-
-                        # Real participation: follow -> like (if required) -> repost -> comment
-                        did_follow = False
-                        did_like = False
-                        did_repost = False
-                        did_comment = False
-                        try:
-                            if settings.do_follow and target.author_uid and not target.already_following:
-                                await self.client.follow_user(target.author_uid)
-                                did_follow = True
-                                self.db.record_auto_follow(
-                                    target.author_uid, target.author_name, target.mid
-                                )
-                                await asyncio.sleep(random.uniform(1.5, 3.5))
-
-                            if need_like:
-                                await self.client.like_post(target.mid)
-                                did_like = True
-                                await asyncio.sleep(random.uniform(1.5, 3.5))
-
-                            if settings.do_repost:
-                                await self.client.repost_post(target.mid, comment_text)
-                                did_repost = True
-                                await asyncio.sleep(random.uniform(2.0, 5.0))
-
-                            if settings.do_comment:
-                                await self.client.comment_post(target.mid, comment_text)
-                                did_comment = True
-
-                            processed_this_run += 1
-                            self.db.record_post(
-                                mid=target.mid,
-                                mblogid=target.mblogid,
-                                author_uid=target.author_uid,
-                                author_name=target.author_name,
-                                post_url=target.post_url,
-                                text_snippet=target.text,
-                                comment_text=comment_text,
-                                did_repost=did_repost,
-                                did_comment=did_comment,
-                                did_follow=did_follow,
-                                did_like=did_like,
-                                status="success",
-                                reason="参与成功",
-                            )
-                            self.db.add_log(
-                                "INFO",
-                                "lottery",
-                                f"参与成功：@{target.author_name} ({target.mid}) | 转发={did_repost} 评论={did_comment} 关注={did_follow} 点赞={did_like}",
+                            candidates = await self.client.search_posts(
+                                kw, page=page, max_age_hours=settings.max_post_age_hours
                             )
                         except SessionExpiredError as exc:
                             await self._handle_critical_error(
@@ -314,44 +290,234 @@ class BotScheduler:
                             )
                             return {"status": "paused", "message": str(exc)}
                         except Exception as exc:
-                            self.db.record_post(
-                                mid=target.mid,
-                                mblogid=target.mblogid,
-                                author_uid=target.author_uid,
-                                author_name=target.author_name,
-                                post_url=target.post_url,
-                                text_snippet=target.text,
-                                comment_text=comment_text,
-                                did_repost=did_repost,
-                                did_comment=did_comment,
-                                did_follow=did_follow,
-                                did_like=did_like,
-                                status="failed",
-                                reason=str(exc),
-                            )
-                            self.db.add_log(
-                                "WARN",
-                                "lottery",
-                                f"参与失败 ({target.mid}): {exc}",
-                            )
+                            self.db.add_log("WARN", "lottery", f"搜索关键词 [{kw}] 第 {page} 页失败: {exc}")
+                            break
 
-                        # Conservative human-like delay between posts
-                        low = min(settings.min_delay_seconds, settings.max_delay_seconds)
-                        high = max(settings.min_delay_seconds, settings.max_delay_seconds)
-                        delay = random.uniform(low, high)
-                        self.db.add_log("INFO", "lottery", f"随机等待 {delay:.1f} 秒后继续...")
-                        await asyncio.sleep(delay)
+                        if not candidates:
+                            break
+
+                        new_in_page = 0
+                        seen_in_page = 0
+                        for post in candidates:
+                            if _reached_limit():
+                                break
+                            if self.db.is_post_seen(post.mid):
+                                seen_in_page += 1
+                                seen_skipped_this_run += 1
+                                continue
+
+                            new_in_page += 1
+
+                            # Fetch full untruncated post detail when possible
+                            detail = None
+                            try:
+                                detail = await self.client.fetch_post_detail(post.mblogid or post.mid)
+                            except SessionExpiredError as exc:
+                                await self._handle_critical_error(
+                                    settings, is_session_expired=True, reason=str(exc)
+                                )
+                                return {"status": "paused", "message": str(exc)}
+                            except RiskControlError as exc:
+                                await self._handle_critical_error(
+                                    settings, is_session_expired=False, reason=str(exc)
+                                )
+                                return {"status": "paused", "message": str(exc)}
+                            except Exception:
+                                detail = None
+
+                            target = detail or post
+                            target.has_lottery_card = target.has_lottery_card or post.has_lottery_card
+                            if target.created_at is None:
+                                target.created_at = post.created_at
+                            if post.urls:
+                                existing_urls = set(target.urls)
+                                for u in post.urls:
+                                    if u not in existing_urls:
+                                        target.urls.append(u)
+                                        existing_urls.add(u)
+
+                            # Populate draw_time from lottery detail link if present
+                            try:
+                                await self._populate_draw_time(target)
+                            except SessionExpiredError as exc:
+                                await self._handle_critical_error(
+                                    settings, is_session_expired=True, reason=str(exc)
+                                )
+                                return {"status": "paused", "message": str(exc)}
+                            except RiskControlError as exc:
+                                await self._handle_critical_error(
+                                    settings, is_session_expired=False, reason=str(exc)
+                                )
+                                return {"status": "paused", "message": str(exc)}
+
+                            ok, reason = evaluate_post(target, settings)
+                            if not ok:
+                                skipped_this_run += 1
+                                self.db.record_post(
+                                    mid=target.mid,
+                                    mblogid=target.mblogid,
+                                    author_uid=target.author_uid,
+                                    author_name=target.author_name,
+                                    post_url=target.post_url,
+                                    text_snippet=target.text,
+                                    status="skipped",
+                                    reason=reason,
+                                )
+                                continue
+
+                            comment_text = generate_comment_text(target.text, settings)
+                            need_like = requires_like(target.text, settings)
+
+                            if settings.dry_run:
+                                processed_this_run += 1
+                                follow_plan: list[str] = []
+                                if settings.do_follow:
+                                    if target.author_uid and not target.already_following:
+                                        follow_plan.append(f"@{target.author_name or target.author_uid}")
+                                    exclude_names = {target.author_name} if target.author_name else set()
+                                    for name in extract_follow_targets(
+                                        target.text, exclude_names=exclude_names
+                                    ):
+                                        follow_plan.append(f"@{name}")
+                                follow_desc = "、".join(follow_plan) if follow_plan else "无"
+                                self.db.record_post(
+                                    mid=target.mid,
+                                    mblogid=target.mblogid,
+                                    author_uid=target.author_uid,
+                                    author_name=target.author_name,
+                                    post_url=target.post_url,
+                                    text_snippet=target.text,
+                                    comment_text=comment_text,
+                                    did_repost=False,
+                                    did_comment=False,
+                                    did_follow=False,
+                                    did_like=False,
+                                    status="dry_run",
+                                    reason=f"演练模式命中（未实际发送，将点赞={need_like}，拟关注={follow_desc}）",
+                                )
+                                self.db.add_log(
+                                    "INFO",
+                                    "lottery",
+                                    f"[演练命中] @{target.author_name} ({target.mid}) | 将点赞={need_like} | 拟关注={follow_desc} | 拟发文案: {comment_text}",
+                                )
+                                await asyncio.sleep(random.uniform(1.0, 2.0))
+                                continue
+
+                            # Real participation: follow -> like -> repost -> comment
+                            did_follow = False
+                            followed_labels: list[str] = []
+                            did_like = False
+                            did_repost = False
+                            did_comment = False
+                            try:
+                                did_follow, followed_labels = await self._resolve_and_follow_accounts(
+                                    target, settings, account_uid=account_uid
+                                )
+
+                                if need_like:
+                                    await self.client.like_post(target.mid)
+                                    did_like = True
+                                    await asyncio.sleep(random.uniform(1.5, 3.5))
+
+                                if settings.do_repost:
+                                    await self.client.repost_post(target.mid, comment_text)
+                                    did_repost = True
+                                    await asyncio.sleep(random.uniform(2.0, 5.0))
+
+                                if settings.do_comment:
+                                    await self.client.comment_post(target.mid, comment_text)
+                                    did_comment = True
+
+                                processed_this_run += 1
+                                follow_info = f" [{', '.join(followed_labels)}]" if followed_labels else ""
+                                success_reason = (
+                                    f"参与成功（关注: {', '.join(followed_labels)}）"
+                                    if followed_labels
+                                    else "参与成功"
+                                )
+                                self.db.record_post(
+                                    mid=target.mid,
+                                    mblogid=target.mblogid,
+                                    author_uid=target.author_uid,
+                                    author_name=target.author_name,
+                                    post_url=target.post_url,
+                                    text_snippet=target.text,
+                                    comment_text=comment_text,
+                                    did_repost=did_repost,
+                                    did_comment=did_comment,
+                                    did_follow=did_follow,
+                                    did_like=did_like,
+                                    status="success",
+                                    reason=success_reason,
+                                )
+                                self.db.add_log(
+                                    "INFO",
+                                    "lottery",
+                                    f"参与成功：@{target.author_name} ({target.mid}) | 转发={did_repost} 评论={did_comment} 关注={did_follow}{follow_info} 点赞={did_like}",
+                                )
+                            except SessionExpiredError as exc:
+                                await self._handle_critical_error(
+                                    settings, is_session_expired=True, reason=str(exc)
+                                )
+                                return {"status": "paused", "message": str(exc)}
+                            except RiskControlError as exc:
+                                await self._handle_critical_error(
+                                    settings, is_session_expired=False, reason=str(exc)
+                                )
+                                return {"status": "paused", "message": str(exc)}
+                            except Exception as exc:
+                                self.db.record_post(
+                                    mid=target.mid,
+                                    mblogid=target.mblogid,
+                                    author_uid=target.author_uid,
+                                    author_name=target.author_name,
+                                    post_url=target.post_url,
+                                    text_snippet=target.text,
+                                    comment_text=comment_text,
+                                    did_repost=did_repost,
+                                    did_comment=did_comment,
+                                    did_follow=did_follow,
+                                    did_like=did_like,
+                                    status="failed",
+                                    reason=str(exc),
+                                )
+                                self.db.add_log(
+                                    "WARN",
+                                    "lottery",
+                                    f"参与失败 ({target.mid}): {exc}",
+                                )
+
+                            # Conservative human-like delay between posts
+                            low = min(settings.min_delay_seconds, settings.max_delay_seconds)
+                            high = max(settings.min_delay_seconds, settings.max_delay_seconds)
+                            delay = random.uniform(low, high)
+                            self.db.add_log("INFO", "lottery", f"随机等待 {delay:.1f} 秒后继续...")
+                            await asyncio.sleep(delay)
+
+                        if _reached_limit():
+                            break
+                        if new_in_page == 0 and page < max_pages:
+                            self.db.add_log(
+                                "INFO",
+                                "lottery",
+                                f"关键词 [{kw}] 第 {page} 页无新候选（已见跳过 {seen_in_page} 条），继续翻第 {page + 1} 页",
+                            )
 
                     # Short pause between search keywords
-                    await asyncio.sleep(random.uniform(3.0, 6.0))
+                    if kw_idx < len(keywords) - 1 and not _reached_limit():
+                        await asyncio.sleep(random.uniform(3.0, 6.0))
 
                 self.db.update_runtime_state(last_run_at=_now_str())
-                summary = f"{mode_label} 本轮扫描完成：命中 {processed_this_run} 条，过滤跳过 {skipped_this_run} 条"
+                summary = (
+                    f"{mode_label} 本轮扫描完成：命中 {processed_this_run} 条，"
+                    f"过滤跳过 {skipped_this_run} 条，已见跳过 {seen_skipped_this_run} 条"
+                )
                 self.db.add_log("INFO", "lottery", summary)
                 return {
                     "status": "ok",
                     "processed": processed_this_run,
                     "skipped": skipped_this_run,
+                    "seen_skipped": seen_skipped_this_run,
                     "message": summary,
                 }
             finally:

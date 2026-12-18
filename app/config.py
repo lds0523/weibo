@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
@@ -14,7 +16,13 @@ STORAGE_STATE_PATH = DATA_DIR / "storage_state.json"
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "weibo123456")
 APP_HOST = os.getenv("APP_HOST", "0.0.0.0")
 APP_PORT = int(os.getenv("APP_PORT", "8080"))
-TIMEZONE = os.getenv("TZ", "Asia/Shanghai")
+TIMEZONE = "Asia/Shanghai"
+SHANGHAI_TZ = ZoneInfo(TIMEZONE)
+
+
+def now_shanghai() -> datetime:
+    """Return current timezone-aware datetime in Asia/Shanghai."""
+    return datetime.now(SHANGHAI_TZ)
 
 
 class BotSettings(BaseModel):
@@ -32,6 +40,7 @@ class BotSettings(BaseModel):
     min_delay_seconds: int = Field(default=30, ge=5, le=600)
     max_delay_seconds: int = Field(default=120, ge=10, le=900)
     max_posts_per_run: int = Field(default=8, ge=1, le=50)
+    max_search_pages: int = Field(default=3, ge=1, le=20)
 
     # Discovery & filters
     search_keywords: list[str] = Field(
@@ -42,7 +51,7 @@ class BotSettings(BaseModel):
             "抽奖详情 转发",
         ]
     )
-    max_post_age_hours: int = Field(default=24, ge=1, le=168)
+    max_post_age_hours: int = Field(default=48, ge=1, le=168)
     require_official_marker: bool = True
     official_markers: list[str] = Field(
         default_factory=lambda: [
@@ -104,22 +113,7 @@ class BotSettings(BaseModel):
     do_repost: bool = True
     do_comment: bool = True
     do_follow: bool = True
-    do_like_when_required: bool = True
-    like_trigger_patterns: list[str] = Field(
-        default_factory=lambda: [
-            "点赞",
-            "点个赞",
-            "点下赞",
-            "转评赞",
-            "转赞评",
-            "赞评转",
-            "赞+转",
-            "转+赞",
-            "评+赞",
-            "赞+评",
-            "👍",
-        ]
-    )
+    do_like: bool = True
     include_required_topics: bool = True
 
     # Comment/repost templates

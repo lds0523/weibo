@@ -11,8 +11,8 @@ from urllib.parse import quote
 import httpx
 from bs4 import BeautifulSoup
 
-from app.config import STORAGE_STATE_PATH
-from app.parser import WeiboPost, parse_weibo_time
+from app.config import STORAGE_STATE_PATH, now_shanghai
+from app.parser import WeiboPost, parse_draw_time_from_lottery_page, parse_weibo_time
 
 logger = logging.getLogger(__name__)
 
@@ -198,10 +198,10 @@ class WeiboWebClient:
             return False, "", ""
 
     async def search_posts(
-        self, keyword: str, page: int = 1, max_age_hours: int = 24
+        self, keyword: str, page: int = 1, max_age_hours: int = 48
     ) -> list[WeiboPost]:
         """Search latest Weibo posts via s.weibo.com web search."""
-        now = datetime.now()
+        now = now_shanghai()
         start = now - timedelta(hours=max_age_hours)
         timescope = f"custom:{start.strftime('%Y-%m-%d-%H')}:{now.strftime('%Y-%m-%d-%H')}"
         url = (
@@ -247,8 +247,14 @@ class WeiboWebClient:
                 href = a.get("href") or ""
                 link_text = a.get_text(strip=True)
                 if href:
+                    if href.startswith("//"):
+                        href = "https:" + href
                     urls.append(href)
-                if "抽奖详情" in link_text or "lottery.media.weibo.com" in href:
+                if (
+                    "抽奖详情" in link_text
+                    or "lottery.media.weibo.com" in href
+                    or "event.weibo.com" in href
+                ):
                     has_lottery_card = True
 
             author_el = card.select_one("a.name")
@@ -297,6 +303,7 @@ class WeiboWebClient:
                 "https://weibo.com/ajax/statuses/show",
                 params={"id": mid_or_mblogid, "locale": "zh-CN"},
             )
+            self._inspect_response(resp)
             data = resp.json()
             self._inspect_response(resp, data)
             if not data or data.get("ok") == 0:
@@ -316,7 +323,11 @@ class WeiboWebClient:
             title = str(u.get("url_title") or "")
             if ori:
                 urls.append(ori)
-            if "抽奖详情" in title or "lottery.media.weibo.com" in ori:
+            if (
+                "抽奖详情" in title
+                or "lottery.media.weibo.com" in ori
+                or "event.weibo.com" in ori
+            ):
                 has_lottery_card = True
 
         page_info = data.get("page_info") or {}
@@ -338,6 +349,52 @@ class WeiboWebClient:
             has_lottery_card=has_lottery_card,
             already_following=bool(user.get("following")),
         )
+
+    async def get_uid_by_screen_name(self, screen_name: str) -> str | None:
+        """Resolve a Weibo screen_name to its numeric UID via profile info API."""
+        clean = (screen_name or "").strip().lstrip("@").strip()
+        if not clean:
+            return None
+
+        async with self._client() as client:
+            resp = await client.get(
+                "https://weibo.com/ajax/profile/info",
+                params={"screen_name": clean},
+            )
+            self._inspect_response(resp)
+            if resp.status_code >= 400:
+                return None
+            try:
+                data = resp.json()
+            except Exception:
+                return None
+            self._inspect_response(resp, data)
+            if not isinstance(data, dict) or data.get("ok") != 1:
+                return None
+            user = (data.get("data") or {}).get("user") or {}
+            uid = user.get("idstr") or user.get("id") or ""
+            return str(uid) if uid else None
+
+    async def fetch_lottery_draw_time(self, url: str) -> datetime | None:
+        """Fetch a lottery detail page (HTML or JSON) and parse its draw/deadline time."""
+        target_url = (url or "").strip()
+        if target_url.startswith("//"):
+            target_url = "https:" + target_url
+        if not target_url.startswith(("http://", "https://")):
+            return None
+
+        async with self._client() as client:
+            resp = await client.get(
+                target_url,
+                headers={
+                    "Accept": "text/html,application/json,text/plain,*/*",
+                    "Referer": "https://weibo.com/",
+                },
+            )
+            self._inspect_response(resp)
+            if resp.status_code >= 400:
+                return None
+            return parse_draw_time_from_lottery_page(resp.text)
 
     async def repost_post(self, mid: str, comment: str) -> None:
         """Repost a Weibo post."""
