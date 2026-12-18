@@ -1,0 +1,16 @@
+services:
+  weibo-lottery-bot:
+    build: .
+    container_name: weibo-lottery-bot
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-weibo123456}
+      - DATA_DIR=/app/data
+      - PUSHDEER_KEY=${PUSHDEER_KEY:-}
+      - PUSHDEER_ENDPOINT=${PUSHDEER_ENDPOINT:-https://api2.pushdeer.com/message/push}
+    volumes:
+      - ./data:/app/data
+    shm_size: "512mb"

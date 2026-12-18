@@ -1,0 +1,643 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>微博自动转评抽奖助手</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1120px; margin: 0 auto; padding: 20px; }
+    h1, h2, h3 { margin: 0 0 12px 0; }
+    .header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    .badge {
+      display: inline-block; padding: 3px 10px; border-radius: 999px;
+      font-size: 12px; font-weight: 600;
+    }
+    .badge-ok { background: rgba(16,185,129,.2); color: #34d399; }
+    .badge-warn { background: rgba(245,158,11,.2); color: #fbbf24; }
+    .badge-err { background: rgba(239,68,68,.2); color: #f87171; }
+    .badge-info { background: rgba(59,130,246,.2); color: #60a5fa; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 10px; padding: 16px; margin-bottom: 16px;
+    }
+    .stat-label { color: var(--muted); font-size: 12px; }
+    .stat-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    .tab-btn {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 14px;
+    }
+    .tab-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .btn {
+      background: var(--primary); color: #fff; border: none; border-radius: 7px;
+      padding: 8px 14px; cursor: pointer; font-size: 13px; font-weight: 500;
+    }
+    .btn:hover { background: var(--primary-hover); }
+    .btn-sec { background: #334155; }
+    .btn-sec:hover { background: #475569; }
+    .btn-warn { background: var(--warn); color: #111; }
+    .btn-danger { background: var(--danger); }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input, textarea, select {
+      width: 100%; background: #0f172a; color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+      font-size: 13px; font-family: inherit;
+    }
+    textarea { min-height: 82px; resize: vertical; }
+    label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .switch-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+    .switch-row input[type="checkbox"] { width: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    a { color: #60a5fa; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .hidden { display: none !important; }
+    .qr-box {
+      background: #fff; padding: 12px; border-radius: 10px;
+      display: inline-block; margin-top: 12px;
+    }
+    .qr-box img { max-width: 240px; display: block; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; background: #0f172a;
+      border: 1px solid var(--primary); padding: 10px 16px; border-radius: 8px;
+      box-shadow: 0 8px 24px rgba(0,0,0,.4); z-index: 999; font-size: 13px;
+    }
+    .login-box { max-width: 380px; margin: 90px auto; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="loginView" class="container login-box hidden">
+    <div class="card">
+      <h2>微博抽奖助手 · 管理登录</h2>
+      <p style="color:var(--muted);font-size:13px;">请输入管理密码（环境变量 <code>ADMIN_PASSWORD</code>，默认 <code>weibo123456</code>）</p>
+      <label>管理密码</label>
+      <input id="adminPwd" type="password" placeholder="输入密码" onkeydown="if(event.key==='Enter') doLogin()" />
+      <div style="margin-top:12px;">
+        <button class="btn" style="width:100%;" onclick="doLogin()">登录后台</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="appView" class="container hidden">
+    <div class="header">
+      <div>
+        <h1>微博自动转评抽奖助手</h1>
+        <div id="headerBadges" class="btn-row"></div>
+      </div>
+      <div class="btn-row">
+        <button class="btn" onclick="triggerRunNow()">立即扫描一次</button>
+        <button class="btn btn-sec" onclick="triggerWinCheck()">检查中奖</button>
+        <button id="resumeBtn" class="btn btn-warn hidden" onclick="resumeBot()">解除暂停</button>
+        <button class="btn btn-sec" onclick="refreshAll()">刷新</button>
+      </div>
+    </div>
+
+    <div id="pauseBanner" class="card hidden" style="border-color:var(--danger);background:rgba(239,68,68,.1);">
+      <strong style="color:#f87171;">⚠️ 任务已自动暂停：</strong>
+      <span id="pauseReasonText"></span>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="stat-label">微博登录状态</div>
+        <div class="stat-val" id="statLogin">-</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">今日已参与 / 上限</div>
+        <div class="stat-val" id="statToday">0 / 40</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">待清理自动关注</div>
+        <div class="stat-val" id="statFollows">0</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">上次扫描时间</div>
+        <div class="stat-val" style="font-size:15px;" id="statLastRun">-</div>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('auth', this)">扫码登录</button>
+      <button class="tab-btn" onclick="switchTab('config', this)">规则与 PushDeer 配置</button>
+      <button class="tab-btn" onclick="switchTab('posts', this)">参与记录</button>
+      <button class="tab-btn" onclick="switchTab('wins', this)">中奖提醒 & 自动关注</button>
+      <button class="tab-btn" onclick="switchTab('logs', this)">运行日志</button>
+    </div>
+
+    <!-- Tab: Auth -->
+    <div id="tab-auth" class="tab-pane">
+      <div class="card">
+        <h3>Playwright 无头扫码登录</h3>
+        <p style="color:var(--muted);font-size:13px;">点击下方按钮后，服务端会临时启动 Chromium 抓取微博登录二维码；扫码成功后自动保存 Cookie 并关闭浏览器释放内存。</p>
+        <div class="btn-row">
+          <button class="btn" onclick="startQR()">获取登录二维码</button>
+          <button class="btn btn-sec" onclick="cancelQR()">取消扫码</button>
+          <button class="btn btn-sec" onclick="verifySession()">校验当前登录态</button>
+        </div>
+        <div id="qrStatusText" style="margin-top:10px;font-size:13px;color:var(--muted);"></div>
+        <div id="qrBox" class="qr-box hidden"><img id="qrImg" alt="微博登录二维码" /></div>
+      </div>
+
+      <div class="card">
+        <h3>备用：手动导入 Cookie</h3>
+        <p style="color:var(--muted);font-size:13px;">如果服务器网络拉取二维码较慢，也可以在本地浏览器登录 <code>weibo.com</code> 后复制请求头中的 <code>Cookie</code> 粘贴到这里。</p>
+        <textarea id="rawCookieInput" placeholder="粘贴包含 SUB=...; SUBP=...; XSRF-TOKEN=... 的完整 Cookie"></textarea>
+        <div style="margin-top:10px;">
+          <button class="btn btn-sec" onclick="importCookie()">导入 Cookie</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab: Config -->
+    <div id="tab-config" class="tab-pane hidden">
+      <div class="card">
+        <h3>运行开关与安全模式</h3>
+        <div class="form-grid">
+          <div>
+            <div class="switch-row"><input id="cfg_enabled" type="checkbox" /><label for="cfg_enabled" style="margin:0;color:var(--text);">启用定时自动扫描任务</label></div>
+            <div class="switch-row"><input id="cfg_dry_run" type="checkbox" /><label for="cfg_dry_run" style="margin:0;color:#fbbf24;">演练模式（Dry-Run：只抓取和筛选，不实际转发/评论/关注，适合本地测试）</label></div>
+            <div class="switch-row"><input id="cfg_require_official" type="checkbox" /><label for="cfg_require_official" style="margin:0;color:var(--text);">强校验官方抽奖标识（@微博抽奖平台 / 抽奖详情）</label></div>
+            <div class="switch-row"><input id="cfg_include_topics" type="checkbox" /><label for="cfg_include_topics" style="margin:0;color:var(--text);">自动提取原帖 #话题# 带入评论</label></div>
+          </div>
+          <div>
+            <div class="switch-row"><input id="cfg_do_repost" type="checkbox" /><label for="cfg_do_repost" style="margin:0;color:var(--text);">执行转发</label></div>
+            <div class="switch-row"><input id="cfg_do_comment" type="checkbox" /><label for="cfg_do_comment" style="margin:0;color:var(--text);">执行评论</label></div>
+            <div class="switch-row"><input id="cfg_do_follow" type="checkbox" /><label for="cfg_do_follow" style="margin:0;color:var(--text);">执行关注博主</label></div>
+            <div class="switch-row"><input id="cfg_do_like_when_required" type="checkbox" /><label for="cfg_do_like_when_required" style="margin:0;color:var(--text);">文案包含“点赞/转评赞”要求时自动点赞</label></div>
+            <div class="switch-row"><input id="cfg_auto_unfollow" type="checkbox" /><label for="cfg_auto_unfollow" style="margin:0;color:var(--text);">自动延迟取关脚本关注的博主</label></div>
+            <div class="switch-row"><input id="cfg_win_check" type="checkbox" /><label for="cfg_win_check" style="margin:0;color:var(--text);">启用中奖通知/私信定时监测</label></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>PushDeer 推送配置</h3>
+        <div class="form-grid">
+          <div>
+            <label>PushDeer Key (pushkey)</label>
+            <input id="cfg_pushdeer_key" placeholder="PDUxxxxxxxx..." />
+          </div>
+          <div>
+            <label>PushDeer 接口地址（默认官方，可改自建地址）</label>
+            <input id="cfg_pushdeer_endpoint" placeholder="https://api2.pushdeer.com/message/push" />
+          </div>
+        </div>
+        <div style="margin-top:10px;" class="btn-row">
+          <button class="btn btn-sec" onclick="testPushDeer()">发送 PushDeer 测试推送</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>频率控制与善后参数</h3>
+        <div class="form-grid">
+          <div><label>扫描周期（分钟）</label><input id="cfg_interval" type="number" /></div>
+          <div><label>活跃时段起（0-23）</label><input id="cfg_hour_start" type="number" /></div>
+          <div><label>活跃时段止（0-23）</label><input id="cfg_hour_end" type="number" /></div>
+          <div><label>每日参与上限</label><input id="cfg_daily_limit" type="number" /></div>
+          <div><label>单轮最多参与条数</label><input id="cfg_max_per_run" type="number" /></div>
+          <div><label>微博发布时效限制（小时）</label><input id="cfg_max_age" type="number" /></div>
+          <div><label>最小随机间隔（秒）</label><input id="cfg_min_delay" type="number" /></div>
+          <div><label>最大随机间隔（秒）</label><input id="cfg_max_delay" type="number" /></div>
+          <div><label>延迟取关天数</label><input id="cfg_unfollow_days" type="number" /></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>关键词、黑名单与防重文案池（每行一条）</h3>
+        <div class="form-grid">
+          <div><label>搜索关键词</label><textarea id="cfg_keywords"></textarea></div>
+          <div><label>黑名单排除词（如 晒单/拼单/下单）</label><textarea id="cfg_blacklist"></textarea></div>
+          <div><label>评论/转发随机文案池</label><textarea id="cfg_templates"></textarea></div>
+          <div><label>中奖监测关键词</label><textarea id="cfg_win_keywords"></textarea></div>
+        </div>
+        <div style="margin-top:14px;">
+          <button class="btn" onclick="saveSettings()">保存全部配置</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab: Participated -->
+    <div id="tab-posts" class="tab-pane hidden">
+      <div class="card">
+        <div class="btn-row" style="justify-content:space-between;margin-bottom:10px;">
+          <h3 style="margin:0;">参与与筛选记录</h3>
+          <select id="postStatusFilter" style="width:160px;" onchange="loadPosts()">
+            <option value="">全部状态</option>
+            <option value="success">参与成功</option>
+            <option value="dry_run">演练命中</option>
+            <option value="skipped">过滤跳过</option>
+            <option value="failed">失败</option>
+          </select>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>时间</th><th>状态</th><th>博主 / 链接</th><th>正文摘要</th><th>文案 / 原因</th></tr></thead>
+            <tbody id="postsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab: Wins & Follows -->
+    <div id="tab-wins" class="tab-pane hidden">
+      <div class="card">
+        <h3>疑似中奖提醒记录</h3>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>时间</th><th>来源</th><th>发送者</th><th>内容</th></tr></thead>
+            <tbody id="winsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="btn-row" style="justify-content:space-between;margin-bottom:10px;">
+          <h3 style="margin:0;">脚本自动关注记录（仅清理此列表）</h3>
+          <button class="btn btn-sec" onclick="triggerUnfollow()">立即执行一次到期取关</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>关注时间</th><th>博主</th><th>状态</th><th>取关时间</th></tr></thead>
+            <tbody id="followsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab: Logs -->
+    <div id="tab-logs" class="tab-pane hidden">
+      <div class="card">
+        <h3>运行日志</h3>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>时间</th><th>级别</th><th>模块</th><th>详情</th></tr></thead>
+            <tbody id="logsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    let qrTimer = null;
+    let currentSettings = null;
+
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.add('hidden'), 3200);
+    }
+
+    async function api(url, opts = {}) {
+      const resp = await fetch(url, {
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      if (resp.status === 401) {
+        showLogin();
+        throw new Error('需要登录');
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || data.message || '请求失败');
+      return data;
+    }
+
+    function showLogin() {
+      document.getElementById('loginView').classList.remove('hidden');
+      document.getElementById('appView').classList.add('hidden');
+    }
+
+    function showApp() {
+      document.getElementById('loginView').classList.add('hidden');
+      document.getElementById('appView').classList.remove('hidden');
+    }
+
+    async function doLogin() {
+      const password = document.getElementById('adminPwd').value;
+      try {
+        await api('/api/login', { method: 'POST', body: JSON.stringify({ password }) });
+        showApp();
+        await refreshAll();
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    function switchTab(name, btn) {
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.add('hidden'));
+      document.getElementById('tab-' + name).classList.remove('hidden');
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      if (name === 'posts') loadPosts();
+      if (name === 'wins') { loadWins(); loadFollows(); }
+      if (name === 'logs') loadLogs();
+    }
+
+    function linesToArr(id) {
+      return document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean);
+    }
+
+    function esc(s) {
+      return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function loadStatus() {
+      const s = await api('/api/status');
+      const rt = s.runtime || {};
+      const badges = [];
+      badges.push(s.enabled ? '<span class="badge badge-ok">自动调度：开启</span>' : '<span class="badge badge-warn">自动调度：关闭</span>');
+      if (s.dry_run) badges.push('<span class="badge badge-info">演练模式 Dry-Run</span>');
+      if (s.is_running_lottery) badges.push('<span class="badge badge-info">扫描运行中...</span>');
+      if (rt.paused) badges.push('<span class="badge badge-err">已暂停</span>');
+      document.getElementById('headerBadges').innerHTML = badges.join('');
+
+      document.getElementById('statLogin').textContent = s.has_cookies
+        ? (rt.account_name ? `@${rt.account_name}` : '已保存 Cookie')
+        : '未登录';
+      document.getElementById('statToday').textContent = `${s.today_participated} / ${s.daily_limit}`;
+      document.getElementById('statFollows').textContent = s.active_auto_follows;
+      document.getElementById('statLastRun').textContent = rt.last_run_at || '暂无';
+
+      const banner = document.getElementById('pauseBanner');
+      const resumeBtn = document.getElementById('resumeBtn');
+      if (rt.paused) {
+        banner.classList.remove('hidden');
+        resumeBtn.classList.remove('hidden');
+        document.getElementById('pauseReasonText').textContent = rt.pause_reason || '未知原因';
+      } else {
+        banner.classList.add('hidden');
+        resumeBtn.classList.add('hidden');
+      }
+      renderQR(s.qr);
+    }
+
+    function renderQR(qr) {
+      if (!qr) return;
+      document.getElementById('qrStatusText').textContent = qr.message || '';
+      const box = document.getElementById('qrBox');
+      const img = document.getElementById('qrImg');
+      if (qr.qr_image) {
+        img.src = qr.qr_image;
+        box.classList.remove('hidden');
+      } else {
+        box.classList.add('hidden');
+      }
+      if (qr.status === 'waiting_scan' || qr.status === 'loading') {
+        if (!qrTimer) {
+          qrTimer = setInterval(async () => {
+            try {
+              const st = await api('/api/auth/qr/status');
+              renderQR(st);
+              if (st.status === 'success') {
+                clearInterval(qrTimer); qrTimer = null;
+                toast('微博扫码登录成功！');
+                await verifySession();
+                await loadStatus();
+              } else if (st.status === 'expired' || st.status === 'error' || st.status === 'idle') {
+                clearInterval(qrTimer); qrTimer = null;
+              }
+            } catch (_) {}
+          }, 2500);
+        }
+      }
+    }
+
+    async function startQR() {
+      toast('正在启动 Chromium 获取二维码...');
+      try {
+        const st = await api('/api/auth/qr/start', { method: 'POST' });
+        renderQR(st);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function cancelQR() {
+      clearInterval(qrTimer); qrTimer = null;
+      const st = await api('/api/auth/qr/cancel', { method: 'POST' });
+      renderQR(st);
+    }
+
+    async function verifySession() {
+      try {
+        const res = await api('/api/auth/verify', { method: 'POST' });
+        toast(res.ok ? `登录有效：@${res.name}` : (res.message || '登录态无效'));
+        await loadStatus();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function importCookie() {
+      const cookie = document.getElementById('rawCookieInput').value.trim();
+      if (!cookie) return toast('请先粘贴 Cookie');
+      try {
+        const res = await api('/api/auth/cookie', { method: 'POST', body: JSON.stringify({ cookie }) });
+        toast(res.message);
+        await verifySession();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function loadSettings() {
+      const c = await api('/api/settings');
+      currentSettings = c;
+      document.getElementById('cfg_enabled').checked = !!c.enabled;
+      document.getElementById('cfg_dry_run').checked = !!c.dry_run;
+      document.getElementById('cfg_require_official').checked = !!c.require_official_marker;
+      document.getElementById('cfg_include_topics').checked = !!c.include_required_topics;
+      document.getElementById('cfg_do_repost').checked = !!c.do_repost;
+      document.getElementById('cfg_do_comment').checked = !!c.do_comment;
+      document.getElementById('cfg_do_follow').checked = !!c.do_follow;
+      document.getElementById('cfg_do_like_when_required').checked = !!c.do_like_when_required;
+      document.getElementById('cfg_auto_unfollow').checked = !!c.auto_unfollow_enabled;
+      document.getElementById('cfg_win_check').checked = !!c.win_check_enabled;
+
+      document.getElementById('cfg_pushdeer_key').value = c.pushdeer_key || '';
+      document.getElementById('cfg_pushdeer_endpoint').value = c.pushdeer_endpoint || '';
+      document.getElementById('cfg_interval').value = c.search_interval_minutes;
+      document.getElementById('cfg_hour_start').value = c.active_hour_start;
+      document.getElementById('cfg_hour_end').value = c.active_hour_end;
+      document.getElementById('cfg_daily_limit').value = c.daily_limit;
+      document.getElementById('cfg_max_per_run').value = c.max_posts_per_run;
+      document.getElementById('cfg_max_age').value = c.max_post_age_hours;
+      document.getElementById('cfg_min_delay').value = c.min_delay_seconds;
+      document.getElementById('cfg_max_delay').value = c.max_delay_seconds;
+      document.getElementById('cfg_unfollow_days').value = c.unfollow_after_days;
+
+      document.getElementById('cfg_keywords').value = (c.search_keywords || []).join('\n');
+      document.getElementById('cfg_blacklist').value = (c.blacklist_keywords || []).join('\n');
+      document.getElementById('cfg_templates').value = (c.comment_templates || []).join('\n');
+      document.getElementById('cfg_win_keywords').value = (c.win_keywords || []).join('\n');
+    }
+
+    async function saveSettings() {
+      const payload = {
+        ...(currentSettings || {}),
+        enabled: document.getElementById('cfg_enabled').checked,
+        dry_run: document.getElementById('cfg_dry_run').checked,
+        require_official_marker: document.getElementById('cfg_require_official').checked,
+        include_required_topics: document.getElementById('cfg_include_topics').checked,
+        do_repost: document.getElementById('cfg_do_repost').checked,
+        do_comment: document.getElementById('cfg_do_comment').checked,
+        do_follow: document.getElementById('cfg_do_follow').checked,
+        do_like_when_required: document.getElementById('cfg_do_like_when_required').checked,
+        auto_unfollow_enabled: document.getElementById('cfg_auto_unfollow').checked,
+        win_check_enabled: document.getElementById('cfg_win_check').checked,
+        pushdeer_key: document.getElementById('cfg_pushdeer_key').value.trim(),
+        pushdeer_endpoint: document.getElementById('cfg_pushdeer_endpoint').value.trim() || 'https://api2.pushdeer.com/message/push',
+        search_interval_minutes: Number(document.getElementById('cfg_interval').value) || 30,
+        active_hour_start: Number(document.getElementById('cfg_hour_start').value),
+        active_hour_end: Number(document.getElementById('cfg_hour_end').value),
+        daily_limit: Number(document.getElementById('cfg_daily_limit').value) || 40,
+        max_posts_per_run: Number(document.getElementById('cfg_max_per_run').value) || 8,
+        max_post_age_hours: Number(document.getElementById('cfg_max_age').value) || 24,
+        min_delay_seconds: Number(document.getElementById('cfg_min_delay').value) || 30,
+        max_delay_seconds: Number(document.getElementById('cfg_max_delay').value) || 120,
+        unfollow_after_days: Number(document.getElementById('cfg_unfollow_days').value) || 14,
+        search_keywords: linesToArr('cfg_keywords'),
+        blacklist_keywords: linesToArr('cfg_blacklist'),
+        comment_templates: linesToArr('cfg_templates'),
+        win_keywords: linesToArr('cfg_win_keywords'),
+      };
+      try {
+        await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
+        toast('配置已保存并生效');
+        await refreshAll();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function testPushDeer() {
+      try {
+        const res = await api('/api/notify/test', {
+          method: 'POST',
+          body: JSON.stringify({
+            pushdeer_key: document.getElementById('cfg_pushdeer_key').value.trim(),
+            pushdeer_endpoint: document.getElementById('cfg_pushdeer_endpoint').value.trim() || 'https://api2.pushdeer.com/message/push',
+          }),
+        });
+        toast(res.message);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function triggerRunNow() {
+      try {
+        const res = await api('/api/control/run-now', { method: 'POST' });
+        toast(res.message);
+        await loadStatus();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function triggerWinCheck() {
+      try {
+        const res = await api('/api/control/check-wins', { method: 'POST' });
+        toast(res.message);
+        await loadWins();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function triggerUnfollow() {
+      try {
+        const res = await api('/api/control/unfollow-now', { method: 'POST' });
+        toast(res.message);
+        await loadFollows();
+        await loadStatus();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function resumeBot() {
+      await api('/api/control/resume', { method: 'POST' });
+      toast('已解除暂停');
+      await loadStatus();
+    }
+
+    async function loadPosts() {
+      const st = document.getElementById('postStatusFilter').value;
+      const data = await api('/api/participated' + (st ? `?status=${st}` : ''));
+      const tbody = document.getElementById('postsTbody');
+      tbody.innerHTML = (data.items || []).map(p => `
+        <tr>
+          <td class="mono">${esc(p.created_at)}</td>
+          <td><span class="badge ${p.status==='success'?'badge-ok':p.status==='dry_run'?'badge-info':p.status==='failed'?'badge-err':'badge-warn'}">${esc(p.status)}</span></td>
+          <td><a href="${esc(p.post_url)}" target="_blank">@${esc(p.author_name || p.author_uid)}</a></td>
+          <td>${esc((p.text_snippet || '').slice(0, 90))}</td>
+          <td>${esc(p.comment_text || p.reason || '')}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="5" style="color:var(--muted);">暂无记录</td></tr>';
+    }
+
+    async function loadWins() {
+      const data = await api('/api/wins');
+      document.getElementById('winsTbody').innerHTML = (data.items || []).map(w => `
+        <tr>
+          <td class="mono">${esc(w.created_at)}</td>
+          <td>${esc(w.source)}</td>
+          <td>${esc(w.sender)}</td>
+          <td><a href="${esc(w.url || '#')}" target="_blank">${esc(w.content)}</a></td>
+        </tr>
+      `).join('') || '<tr><td colspan="4" style="color:var(--muted);">暂无中奖提醒</td></tr>';
+    }
+
+    async function loadFollows() {
+      const data = await api('/api/follows');
+      document.getElementById('followsTbody').innerHTML = (data.items || []).map(f => `
+        <tr>
+          <td class="mono">${esc(f.followed_at)}</td>
+          <td><a href="https://weibo.com/u/${esc(f.uid)}" target="_blank">@${esc(f.screen_name || f.uid)}</a></td>
+          <td><span class="badge ${f.status==='followed'?'badge-info':'badge-ok'}">${esc(f.status)}</span></td>
+          <td class="mono">${esc(f.unfollowed_at || '-')}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="4" style="color:var(--muted);">暂无记录</td></tr>';
+    }
+
+    async function loadLogs() {
+      const data = await api('/api/logs');
+      document.getElementById('logsTbody').innerHTML = (data.items || []).map(l => `
+        <tr>
+          <td class="mono">${esc(l.created_at)}</td>
+          <td><span class="badge ${l.level==='ERROR'?'badge-err':l.level==='WARN'?'badge-warn':'badge-info'}">${esc(l.level)}</span></td>
+          <td class="mono">${esc(l.category)}</td>
+          <td>${esc(l.message)}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="4" style="color:var(--muted);">暂无日志</td></tr>';
+    }
+
+    async function refreshAll() {
+      try {
+        await loadStatus();
+        await loadSettings();
+        showApp();
+      } catch (e) {
+        if (e.message !== '需要登录') toast(e.message);
+      }
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>
