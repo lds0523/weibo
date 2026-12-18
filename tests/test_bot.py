@@ -322,6 +322,98 @@ def test_evaluate_post_draw_time_rules():
     assert ok3 is True
 
 
+def test_parse_draw_time_from_window_data_real_fixture_and_evaluate():
+    # Real lottery.media.weibo.com/lottery/h5/history/list structure (anonymized)
+    # Includes `|| '';`, braces/escaped quotes inside string values, and weibo.created_at
+    real_page_html = """<!doctype html>
+<html>
+<head><title>微博抽奖</title></head>
+<body>
+<div id="app"></div>
+<script>
+window.__DATA__ = {
+  "total": 1,
+  "list": [
+    {
+      "name": "现金66元/人",
+      "total": 1,
+      "amount": 6600,
+      "type": 3,
+      "filter": "<p>(1) 转发微博</p><p>(2) 关注我 {含花括号} 和 \\"转义引号\\"</p>",
+      "time": "2026年12月17日 22:00",
+      "status": 1,
+      "result_url": "https://lottery.media.weibo.com/lottery/h5/result/new?id=1001&pageid=2002"
+    }
+  ],
+  "weibo": {
+    "mid": "5377057370409577",
+    "created_at": "2026-12-17 10:17:21",
+    "text": "转发抽奖，无开奖时间文本 {测试} 抽奖详情"
+  },
+  "cur_page": "1",
+  "total_page": 1
+} || '';
+</script>
+</body>
+</html>"""
+
+    draw_dt = parse_draw_time_from_lottery_page(real_page_html, now=_sh(2026, 12, 19, 5, 24))
+    assert draw_dt == _sh(2026, 12, 17, 22, 0)
+    assert draw_dt.tzinfo == SHANGHAI_TZ
+
+    # Post published within 48h (2026-12-17 10:17) evaluated at 2026-12-19 05:24 (~43h old),
+    # must be skipped because populated draw_time (2026-12-17 22:00) already passed.
+    settings = BotSettings(max_post_age_hours=48)
+    post = WeiboPost(
+        mid="5377057370409577",
+        author_name="示例博主",
+        text="转发抽奖，不过多条件 抽奖详情",
+        created_at=_sh(2026, 12, 17, 10, 17),
+        draw_time=draw_dt,
+        has_lottery_card=True,
+    )
+    ok, reason = evaluate_post(post, settings, now=_sh(2026, 12, 19, 5, 24))
+    assert ok is False
+    assert "开奖时间已过" in reason
+
+
+def test_parse_draw_time_window_data_multi_prize_timestamps_and_non_draw_guard():
+    # 1) Multi-prize list picks the latest draw time
+    multi_prize_html = """<script>
+    window.__DATA__ = {
+      "total": 2,
+      "list": [
+        {"name": "一等奖", "time": "2026年12月17日 22:00", "status": 1},
+        {"name": "二等奖", "time": "2026年12月20日 21:30", "status": 0}
+      ],
+      "weibo": {"created_at": "2026-12-17 10:17:21"}
+    } || '';
+    </script>"""
+    assert parse_draw_time_from_lottery_page(multi_prize_html) == _sh(2026, 12, 20, 21, 30)
+
+    # 2) Supports numeric/string unix timestamps (seconds and milliseconds) in __DATA__.list[].time
+    expected_ts_dt = _sh(2026, 12, 21, 20, 0)
+    ts_sec = int(expected_ts_dt.timestamp())
+    ts_html = f"""<script>
+    window.__DATA__ = {{
+      "list": [
+        {{"name": "奖品A", "time": {ts_sec - 3600}}},
+        {{"name": "奖品B", "time": "{ts_sec * 1000}"}}
+      ]
+    }} || '';
+    </script>"""
+    assert parse_draw_time_from_lottery_page(ts_html) == expected_ts_dt
+
+    # 3) Do NOT treat generic `time` or `created_at` in arbitrary JSON (or empty list __DATA__) as draw time
+    arbitrary_json = '{"total": 1, "list": [{"time": "2026年12月25日 20:00"}], "weibo": {"created_at": "2026-12-17 10:17:21"}}'
+    assert parse_draw_time_from_lottery_page(arbitrary_json) is None
+
+    empty_list_window_data = """<script>
+    window.__DATA__ = {"total": 0, "list": [], "weibo": {"created_at": "2026-12-17 10:17:21"}} || '';
+    </script>"""
+    assert parse_draw_time_from_lottery_page(empty_list_window_data) is None
+
+
 def test_extract_lottery_detail_urls():
     post = WeiboPost(
         mid="30001",

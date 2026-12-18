@@ -94,6 +94,9 @@ _RAW_KV_RE = re.compile(
 _RAW_TS_NEAR_KW_RE = re.compile(
     r"(?:开奖时间|开奖|截止时间|截止|截至)[^0-9]{0,20}(\d{13}|\d{10})"
 )
+_WINDOW_DATA_RE = re.compile(
+    r"(?<![A-Za-z0-9_$])(?:window\s*\.\s*)?__DATA__\s*=\s*"
+)
 
 _MIN_TS_SEC = 1_577_836_800  # 2020-01-01 UTC
 _MAX_TS_SEC = 2_524_608_000  # 2050-01-01 UTC
@@ -365,38 +368,39 @@ def parse_draw_time_from_text(
     return matches[0][1]
 
 
+def _parse_json_datetime_value(val: Any, anchor: datetime) -> datetime | None:
+    """Parse a JSON scalar value (timestamp or datetime string) in Asia/Shanghai."""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return _timestamp_to_shanghai(val)
+    if isinstance(val, str):
+        sv = val.strip()
+        if not sv:
+            return None
+        if sv.isdigit():
+            dt = _timestamp_to_shanghai(int(sv))
+            if dt is not None:
+                return dt
+        return parse_weibo_time(sv, now=anchor) or _parse_datetime_expr(sv, anchor)
+    return None
+
+
 def _extract_draw_time_from_json_obj(obj: Any, anchor: datetime) -> datetime | None:
     if isinstance(obj, dict):
         for k, v in obj.items():
-            key_str = str(k)
-            if _DRAW_KEY_RE.search(key_str):
-                if isinstance(v, (int, float)):
-                    dt = _timestamp_to_shanghai(v)
-                    if dt is not None:
-                        return dt
-                elif isinstance(v, str):
-                    sv = v.strip()
-                    if sv.isdigit():
-                        dt = _timestamp_to_shanghai(int(sv))
-                        if dt is not None:
-                            return dt
-                    dt = parse_weibo_time(sv, now=anchor) or _parse_datetime_expr(sv, anchor)
-                    if dt is not None:
-                        return dt
+            if _DRAW_KEY_RE.search(str(k)):
+                dt = _parse_json_datetime_value(v, anchor)
+                if dt is not None:
+                    return dt
 
         # Handle label/value pairs e.g. {"title": "开奖时间", "value": "2026-12-20 20:00"}
         label = str(obj.get("label") or obj.get("title") or obj.get("name") or "")
         if any(kw in label for kw in ("开奖", "截止", "截至")):
             for vk in ("value", "text", "content", "time", "desc"):
-                val = obj.get(vk)
-                if isinstance(val, (int, float)):
-                    dt = _timestamp_to_shanghai(val)
-                    if dt is not None:
-                        return dt
-                elif isinstance(val, str):
-                    dt = parse_weibo_time(val, now=anchor) or _parse_datetime_expr(val, anchor)
-                    if dt is not None:
-                        return dt
+                dt = _parse_json_datetime_value(obj.get(vk), anchor)
+                if dt is not None:
+                    return dt
 
         for v in obj.values():
             dt = _extract_draw_time_from_json_obj(v, anchor)
@@ -407,6 +411,41 @@ def _extract_draw_time_from_json_obj(obj: Any, anchor: datetime) -> datetime | N
             dt = _extract_draw_time_from_json_obj(item, anchor)
             if dt is not None:
                 return dt
+    return None
+
+
+def _extract_draw_time_from_window_data(body: str, anchor: datetime) -> datetime | None:
+    """Extract draw time from embedded `window.__DATA__ = {...}` JSON."""
+    decoder = json.JSONDecoder()
+    for m in _WINDOW_DATA_RE.finditer(body):
+        pos = m.end()
+        if pos < len(body) and body[pos] == "(":
+            pos += 1
+            while pos < len(body) and body[pos].isspace():
+                pos += 1
+        if pos >= len(body) or body[pos] != "{":
+            continue
+        try:
+            payload, _ = decoder.raw_decode(body, pos)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+
+        items = payload.get("list")
+        if isinstance(items, list):
+            draw_times: list[datetime] = []
+            for item in items:
+                if isinstance(item, dict) and "time" in item:
+                    dt = _parse_json_datetime_value(item.get("time"), anchor)
+                    if dt is not None:
+                        draw_times.append(dt)
+            if draw_times:
+                return max(draw_times)
+
+        dt = _extract_draw_time_from_json_obj(payload, anchor)
+        if dt is not None:
+            return dt
     return None
 
 
@@ -434,7 +473,12 @@ def parse_draw_time_from_lottery_page(
         except Exception:
             pass
 
-    # 2) HTML visible text or plain text
+    # 2) Embedded window.__DATA__ JSON payload (e.g. lottery.media.weibo.com)
+    dt = _extract_draw_time_from_window_data(body, anchor)
+    if dt is not None:
+        return dt
+
+    # 3) HTML visible text or plain text
     if "<" in body and ">" in body:
         soup = BeautifulSoup(body, "html.parser")
         visible_text = soup.get_text(" ", strip=True)
