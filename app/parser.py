@@ -118,6 +118,9 @@ class WeiboPost:
     extra_topics: list[str] = field(default_factory=list)
     has_lottery_card: bool = False
     already_following: bool = False
+    reposts_count: int = 0
+    comments_count: int = 0
+    attitudes_count: int = 0
 
 
 def parse_weibo_time(raw: str | None, now: datetime | None = None) -> datetime | None:
@@ -677,6 +680,19 @@ def evaluate_post(
     for pat in settings.skip_quiz_patterns:
         if pat and pat in text:
             return False, f"需要复杂答题或互动（命中: {pat}）"
+
+    # 6) Skip posts whose reposts, comments, and likes are all at/below threshold
+    threshold = settings.min_engagement_threshold
+    if (
+        threshold > 0
+        and post.reposts_count <= threshold
+        and post.comments_count <= threshold
+        and post.attitudes_count <= threshold
+    ):
+        return (
+            False,
+            f"转评赞过低（转{post.reposts_count}/评{post.comments_count}/赞{post.attitudes_count}，均不超过{threshold}）",
+        )
 
     return True, "符合抽奖条件"
 

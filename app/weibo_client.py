@@ -45,6 +45,26 @@ class RiskControlError(RuntimeError):
     """Raised when Weibo triggers CAPTCHA or rate-limit/risk protection."""
 
 
+def _safe_nonnegative_int(value: Any) -> int:
+    """Safely parse a count field that may be int, float, or numeric string."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    if isinstance(value, str):
+        text = value.strip().replace(",", "")
+        if not text:
+            return 0
+        try:
+            return max(0, int(text))
+        except ValueError:
+            try:
+                return max(0, int(float(text)))
+            except ValueError:
+                return 0
+    return 0
+
+
 class WeiboWebClient:
     """Lightweight HTTP client for Weibo Web APIs using Playwright storage_state cookies."""
 
@@ -372,6 +392,9 @@ class WeiboWebClient:
             extra_topics=extra_topics,
             has_lottery_card=has_lottery_card,
             already_following=bool(user.get("following")),
+            reposts_count=_safe_nonnegative_int(data.get("reposts_count")),
+            comments_count=_safe_nonnegative_int(data.get("comments_count")),
+            attitudes_count=_safe_nonnegative_int(data.get("attitudes_count")),
         )
 
     async def get_uid_by_screen_name(self, screen_name: str) -> str | None:

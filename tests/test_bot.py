@@ -40,6 +40,9 @@ def test_evaluate_post_accepts_valid_official_lottery():
         author_name="数码博主",
         text="转发加关注抽一位送耳机！明天开奖 @微博抽奖平台",
         created_at=now - timedelta(hours=3),
+        reposts_count=20,
+        comments_count=10,
+        attitudes_count=30,
     )
     ok, reason = evaluate_post(post, settings, now=now)
     assert ok is True
@@ -54,6 +57,9 @@ def test_evaluate_post_accepts_lottery_detail_link():
         text="转评抽送50元红包 抽奖详情",
         created_at=now - timedelta(hours=1),
         has_lottery_card=True,
+        reposts_count=6,
+        comments_count=1,
+        attitudes_count=1,
     )
     ok, _ = evaluate_post(post, settings, now=now)
     assert ok is True
@@ -94,6 +100,7 @@ def test_evaluate_post_default_48_hours_fallback():
         mid="10048a",
         text="转发抽奖 @微博抽奖平台",
         created_at=now - timedelta(hours=36),
+        reposts_count=6,
     )
     ok1, _ = evaluate_post(within_48h, settings, now=now)
     assert ok1 is True
@@ -347,6 +354,7 @@ def test_evaluate_post_draw_time_rules():
         mid="20001",
         text="长期抽奖活动，开奖时间：2026年12月20日 20:00 @微博抽奖平台",
         created_at=_sh(2026, 12, 10, 12, 0),
+        reposts_count=6,
     )
     ok1, _ = evaluate_post(future_draw_post, settings, now=now_tokyo)
     assert ok1 is True
@@ -368,6 +376,7 @@ def test_evaluate_post_draw_time_rules():
         created_at=_sh(2026, 12, 1, 10, 0),
         draw_time=_sh(2026, 12, 25, 20, 0),
         has_lottery_card=True,
+        reposts_count=6,
     )
     ok3, _ = evaluate_post(detail_draw_post, settings, now=now_tokyo)
     assert ok3 is True
@@ -597,6 +606,7 @@ async def test_scheduler_pagination_finds_new_candidates_across_pages(
                 author_name="博主21",
                 text="第2页新抽奖 关注@ExtraA @微博抽奖平台",
                 draw_time=future_draw,
+                reposts_count=6,
             ),
         ],
         3: [
@@ -606,6 +616,7 @@ async def test_scheduler_pagination_finds_new_candidates_across_pages(
                 author_name="博主31",
                 text="第3页新抽奖 @微博抽奖平台",
                 draw_time=future_draw,
+                reposts_count=6,
             ),
         ],
         4: [
@@ -665,6 +676,7 @@ async def test_scheduler_multi_follow_dedup_failures_and_toggle(
         author_name="主博主",
         text="同时关注@别名同主博主 @品牌A @找不到的人 @品牌B @微博抽奖平台",
         draw_time=future_draw,
+        reposts_count=6,
     )
     client = FakeWeiboClient(
         pages={1: [post1]},
@@ -698,6 +710,7 @@ async def test_scheduler_multi_follow_dedup_failures_and_toggle(
         author_name="博主2",
         text="关注@品牌C @品牌D 转发抽奖 @微博抽奖平台",
         draw_time=future_draw,
+        reposts_count=6,
     )
     client2 = FakeWeiboClient(pages={1: [post2]}, uid_map={"品牌C": "301", "品牌D": "302"})
     scheduler2 = BotScheduler(db=db, client=client2, notifier=PushDeerNotifier())  # type: ignore[arg-type]
@@ -732,6 +745,7 @@ async def test_scheduler_lottery_link_fallback_and_risk_propagation(
         created_at=now - timedelta(hours=10),
         urls=["https://lottery.media.weibo.com/fail"],
         has_lottery_card=True,
+        reposts_count=6,
     )
     # Detail link returns past draw_time -> rejected even though created_at is fresh
     post_expired_link = WeiboPost(
@@ -768,6 +782,7 @@ async def test_scheduler_lottery_link_fallback_and_risk_propagation(
         text="关注@触发风控号 @微博抽奖平台",
         already_following=True,
         draw_time=now + timedelta(hours=5),
+        reposts_count=6,
     )
     client_risk = FakeWeiboClient(
         pages={1: [post_risk]},
@@ -1035,6 +1050,7 @@ def test_evaluate_post_future_draw_ignores_48h_age_limit():
         text="12月15日发的抽奖 12月25日开奖 @微博抽奖平台",
         created_at=now - timedelta(days=5),
         draw_time=now + timedelta(days=5),
+        reposts_count=6,
     )
     ok, _ = evaluate_post(old_with_future_draw, settings, now=now)
     assert ok is True
@@ -1113,6 +1129,7 @@ async def test_scheduler_prefilter_skips_unmarked_posts_before_detail(
         mid="text_marker",
         text="转发抽奖 @微博抽奖平台",
         created_at=now - timedelta(hours=1),
+        reposts_count=6,
     )
     client = FakeWeiboClient(
         pages={1: [post_no_marker, post_lottery_url, post_text_marker]},
@@ -1122,6 +1139,7 @@ async def test_scheduler_prefilter_skips_unmarked_posts_before_detail(
                 text="转发抽奖 抽奖详情",
                 draw_time=future_draw,
                 has_lottery_card=True,
+                reposts_count=6,
             )
         },
     )
@@ -1139,3 +1157,136 @@ async def test_scheduler_prefilter_skips_unmarked_posts_before_detail(
     assert len(skipped) == 1
     assert skipped[0]["mid"] == "no_marker"
     assert "搜索阶段无官方抽奖标识" in skipped[0]["reason"]
+
+
+def test_evaluate_post_filters_low_engagement_and_reports_counts():
+    settings = BotSettings()
+    now = _sh(2026, 12, 18, 12, 0)
+    post = WeiboPost(
+        mid="low_111",
+        text="抽奖详情 转发抽奖 @微博抽奖平台",
+        created_at=now - timedelta(hours=1),
+        has_lottery_card=True,
+        reposts_count=1,
+        comments_count=1,
+        attitudes_count=1,
+    )
+    ok, reason = evaluate_post(post, settings, now=now)
+    assert ok is False
+    assert "转评赞过低" in reason
+    assert "转1/评1/赞1" in reason
+    assert "5" in reason
+
+
+def test_evaluate_post_engagement_filter_boundary_and_any_metric_above():
+    settings = BotSettings(min_engagement_threshold=5)
+    now = _sh(2026, 12, 18, 12, 0)
+
+    # All three exactly equal to threshold -> filtered
+    at_threshold = WeiboPost(
+        mid="eq_555",
+        text="转发抽奖 @微博抽奖平台",
+        created_at=now - timedelta(hours=1),
+        reposts_count=5,
+        comments_count=5,
+        attitudes_count=5,
+    )
+    ok_eq, reason_eq = evaluate_post(at_threshold, settings, now=now)
+    assert ok_eq is False
+    assert "转5/评5/赞5" in reason_eq
+
+    # Any single metric above threshold -> not filtered by this rule
+    for counts in ((6, 1, 1), (1, 6, 1), (1, 1, 6)):
+        post = WeiboPost(
+            mid=f"above_{counts}",
+            text="转发抽奖 @微博抽奖平台",
+            created_at=now - timedelta(hours=1),
+            reposts_count=counts[0],
+            comments_count=counts[1],
+            attitudes_count=counts[2],
+        )
+        ok, reason = evaluate_post(post, settings, now=now)
+        assert ok is True
+        assert "转评赞过低" not in reason
+
+
+def test_evaluate_post_engagement_filter_disabled_when_threshold_zero():
+    settings = BotSettings(min_engagement_threshold=0)
+    now = _sh(2026, 12, 18, 12, 0)
+    post = WeiboPost(
+        mid="zero_off",
+        text="转发抽奖 @微博抽奖平台",
+        created_at=now - timedelta(hours=1),
+        reposts_count=0,
+        comments_count=0,
+        attitudes_count=0,
+    )
+    ok, reason = evaluate_post(post, settings, now=now)
+    assert ok is True
+    assert "转评赞过低" not in reason
+
+
+def test_min_engagement_threshold_default_and_legacy_settings_compat(tmp_path: Path):
+    settings = BotSettings()
+    assert settings.min_engagement_threshold == 5
+
+    legacy_payload = settings.to_dict()
+    legacy_payload.pop("min_engagement_threshold")
+    db = Database(db_path=tmp_path / "legacy_engagement.db")
+    db.set_kv("bot_settings", legacy_payload)
+    loaded = db.load_settings()
+    assert loaded.min_engagement_threshold == 5
+
+
+@pytest.mark.asyncio
+async def test_fetch_post_detail_parses_engagement_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    storage = tmp_path / "storage_state.json"
+    storage.write_text('{"cookies": [{"name": "SUB", "value": "valid_sub"}]}', encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ajax/statuses/show":
+            req_id = request.url.params.get("id", "")
+            if req_id == "string_counts":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": 1,
+                        "mid": "880001",
+                        "mblogid": "string_counts",
+                        "text_raw": "转发抽奖 @微博抽奖平台",
+                        "user": {"id": 2001, "screen_name": "计数测试号"},
+                        "reposts_count": "6",
+                        "comments_count": 1,
+                        "attitudes_count": "12",
+                    },
+                )
+            if req_id == "missing_counts":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": 1,
+                        "mid": "880002",
+                        "mblogid": "missing_counts",
+                        "text_raw": "转发抽奖 @微博抽奖平台",
+                        "user": {"id": 2002, "screen_name": "缺失计数号"},
+                    },
+                )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    client = WeiboWebClient(storage_path=storage)
+    monkeypatch.setattr(client, "_client", lambda: httpx.AsyncClient(transport=transport))
+
+    parsed = await client.fetch_post_detail("string_counts")
+    assert parsed is not None
+    assert parsed.reposts_count == 6
+    assert parsed.comments_count == 1
+    assert parsed.attitudes_count == 12
+
+    missing = await client.fetch_post_detail("missing_counts")
+    assert missing is not None
+    assert missing.reposts_count == 0
+    assert missing.comments_count == 0
+    assert missing.attitudes_count == 0

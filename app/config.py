@@ -56,6 +56,7 @@ class BotSettings(BaseModel):
     )
     search_window_hours: int = Field(default=168, ge=1, le=720)
     max_post_age_hours: int = Field(default=48, ge=1, le=168)
+    min_engagement_threshold: int = Field(default=5, ge=0)
     require_official_marker: bool = True
     official_markers: list[str] = Field(
         default_factory=lambda: [

@@ -225,6 +225,7 @@
           <div><label>每关键词最大翻页数</label><input id="cfg_max_pages" type="number" min="1" max="20" /></div>
           <div><label>搜索时间窗口（小时），老帖只要开奖未过仍可参与</label><input id="cfg_search_window" type="number" min="1" max="720" /></div>
           <div><label>微博发布时效限制（小时，未解析到开奖时间时生效）</label><input id="cfg_max_age" type="number" /></div>
+          <div><label>转评赞过滤阈值（三个都不超过此数则跳过，0=关闭）</label><input id="cfg_min_engagement" type="number" min="0" /></div>
           <div><label>最小随机间隔（秒）</label><input id="cfg_min_delay" type="number" /></div>
           <div><label>最大随机间隔（秒）</label><input id="cfg_max_delay" type="number" /></div>
           <div><label>延迟取关天数</label><input id="cfg_unfollow_days" type="number" /></div>
@@ -490,6 +491,7 @@
       document.getElementById('cfg_max_pages').value = c.max_search_pages;
       document.getElementById('cfg_search_window').value = c.search_window_hours;
       document.getElementById('cfg_max_age').value = c.max_post_age_hours;
+      document.getElementById('cfg_min_engagement').value = c.min_engagement_threshold ?? 5;
       document.getElementById('cfg_min_delay').value = c.min_delay_seconds;
       document.getElementById('cfg_max_delay').value = c.max_delay_seconds;
       document.getElementById('cfg_unfollow_days').value = c.unfollow_after_days;
@@ -501,6 +503,7 @@
     }
 
     async function saveSettings() {
+      const minEngVal = Number(document.getElementById('cfg_min_engagement').value);
       const payload = {
         ...(currentSettings || {}),
         enabled: document.getElementById('cfg_enabled').checked,
@@ -523,6 +526,7 @@
         max_search_pages: Number(document.getElementById('cfg_max_pages').value) || 3,
         search_window_hours: Number(document.getElementById('cfg_search_window').value) || 168,
         max_post_age_hours: Number(document.getElementById('cfg_max_age').value) || 48,
+        min_engagement_threshold: Number.isFinite(minEngVal) && document.getElementById('cfg_min_engagement').value !== '' ? Math.max(0, Math.trunc(minEngVal)) : 5,
         min_delay_seconds: Number(document.getElementById('cfg_min_delay').value) || 30,
         max_delay_seconds: Number(document.getElementById('cfg_max_delay').value) || 120,
         unfollow_after_days: Number(document.getElementById('cfg_unfollow_days').value) || 14,
