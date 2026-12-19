@@ -49,8 +49,12 @@ class BotSettings(BaseModel):
             "转评抽 @微博抽奖平台",
             "抽一位 微博抽奖平台",
             "抽奖详情 转发",
+            "每日一抽",
+            "转发抽奖",
+            "转评抽",
         ]
     )
+    search_window_hours: int = Field(default=168, ge=1, le=720)
     max_post_age_hours: int = Field(default=48, ge=1, le=168)
     require_official_marker: bool = True
     official_markers: list[str] = Field(

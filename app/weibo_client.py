@@ -12,7 +12,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.config import STORAGE_STATE_PATH, now_shanghai
-from app.parser import WeiboPost, parse_draw_time_from_lottery_page, parse_weibo_time
+from app.parser import TOPIC_REGEX, WeiboPost, parse_draw_time_from_lottery_page, parse_weibo_time
 
 logger = logging.getLogger(__name__)
 
@@ -309,20 +309,43 @@ class WeiboWebClient:
             if not data or data.get("ok") == 0:
                 return None
 
-        user = data.get("user") or {}
-        mid = str(data.get("mid") or data.get("id") or mid_or_mblogid)
-        mblogid = str(data.get("mblogid") or "")
-        author_uid = str(user.get("id") or "")
-        author_name = str(user.get("screen_name") or "")
-        text = str(data.get("text_raw") or data.get("text") or "")
+            user = data.get("user") or {}
+            mid = str(data.get("mid") or data.get("id") or mid_or_mblogid)
+            mblogid = str(data.get("mblogid") or "")
+            author_uid = str(user.get("id") or "")
+            author_name = str(user.get("screen_name") or "")
+            text = str(data.get("text_raw") or data.get("text") or "")
+
+            if data.get("isLongText") and mid:
+                try:
+                    long_resp = await client.get(
+                        "https://weibo.com/ajax/statuses/longtext",
+                        params={"id": mid},
+                    )
+                    self._inspect_response(long_resp)
+                    long_payload = long_resp.json()
+                    self._inspect_response(long_resp, long_payload)
+                    if isinstance(long_payload, dict) and long_payload.get("ok") != 0:
+                        long_data = long_payload.get("data") or {}
+                        long_text = str(long_data.get("longTextContent") or "").strip()
+                        if long_text:
+                            text = long_text
+                except (SessionExpiredError, RiskControlError):
+                    raise
+                except Exception as exc:
+                    logger.warning("fetch longtext failed for mid=%s: %s", mid, exc)
 
         urls: list[str] = []
+        extra_topics: list[str] = []
         has_lottery_card = False
         for u in data.get("url_struct") or []:
-            ori = str(u.get("ori_url") or u.get("long_url") or u.get("short_url") or "")
+            short_url = str(u.get("short_url") or "").strip()
+            ori = str(u.get("ori_url") or u.get("long_url") or short_url or "")
             title = str(u.get("url_title") or "")
             if ori:
                 urls.append(ori)
+            if short_url and TOPIC_REGEX.fullmatch(short_url):
+                extra_topics.append(short_url)
             if (
                 "抽奖详情" in title
                 or "lottery.media.weibo.com" in ori
@@ -346,6 +369,7 @@ class WeiboWebClient:
             created_at=parse_weibo_time(data.get("created_at")),
             post_url=f"https://weibo.com/{author_uid}/{mblogid or mid}",
             urls=urls,
+            extra_topics=extra_topics,
             has_lottery_card=has_lottery_card,
             already_following=bool(user.get("following")),
         )

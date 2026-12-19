@@ -13,6 +13,7 @@ from app.config import BotSettings, TIMEZONE, now_shanghai
 from app.database import Database
 from app.notifier import PushDeerNotifier
 from app.parser import (
+    LOTTERY_LINK_DOMAINS,
     WeiboPost,
     evaluate_post,
     extract_follow_targets,
@@ -277,7 +278,7 @@ class BotScheduler:
 
                         try:
                             candidates = await self.client.search_posts(
-                                kw, page=page, max_age_hours=settings.max_post_age_hours
+                                kw, page=page, max_age_hours=settings.search_window_hours
                             )
                         except SessionExpiredError as exc:
                             await self._handle_critical_error(
@@ -307,6 +308,32 @@ class BotScheduler:
                                 continue
 
                             new_in_page += 1
+
+                            # Pre-filter search results before fetching full post detail to save requests
+                            if settings.require_official_marker:
+                                combined_search = post.text + " " + " ".join(post.urls)
+                                has_official_marker = post.has_lottery_card or any(
+                                    marker and marker in combined_search
+                                    for marker in settings.official_markers
+                                )
+                                has_lottery_link = any(
+                                    domain in (u or "").lower()
+                                    for u in post.urls
+                                    for domain in LOTTERY_LINK_DOMAINS
+                                )
+                                if not has_official_marker and not has_lottery_link:
+                                    skipped_this_run += 1
+                                    self.db.record_post(
+                                        mid=post.mid,
+                                        mblogid=post.mblogid,
+                                        author_uid=post.author_uid,
+                                        author_name=post.author_name,
+                                        post_url=post.post_url,
+                                        text_snippet=post.text,
+                                        status="skipped",
+                                        reason="搜索阶段无官方抽奖标识（未拉取详情）",
+                                    )
+                                    continue
 
                             # Fetch full untruncated post detail when possible
                             detail = None
@@ -365,7 +392,12 @@ class BotScheduler:
                                 )
                                 continue
 
-                            comment_text = generate_comment_text(target.text, settings)
+                            comment_text = generate_comment_text(
+                                target.text,
+                                settings,
+                                extra_topics=target.extra_topics,
+                                urls=target.urls,
+                            )
                             need_like = requires_like(target.text, settings)
 
                             if settings.dry_run:

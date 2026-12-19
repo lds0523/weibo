@@ -184,7 +184,7 @@
             <div class="switch-row"><input id="cfg_enabled" type="checkbox" /><label for="cfg_enabled" style="margin:0;color:var(--text);">启用定时自动扫描任务</label></div>
             <div class="switch-row"><input id="cfg_dry_run" type="checkbox" /><label for="cfg_dry_run" style="margin:0;color:#fbbf24;">演练模式（Dry-Run：只抓取和筛选，不实际转发/评论/关注/点赞，适合本地测试）</label></div>
             <div class="switch-row"><input id="cfg_require_official" type="checkbox" /><label for="cfg_require_official" style="margin:0;color:var(--text);">强校验官方抽奖标识（@微博抽奖平台 / 抽奖详情）</label></div>
-            <div class="switch-row"><input id="cfg_include_topics" type="checkbox" /><label for="cfg_include_topics" style="margin:0;color:var(--text);">自动提取原帖 #话题# 带入评论</label></div>
+            <div class="switch-row"><input id="cfg_include_topics" type="checkbox" /><label for="cfg_include_topics" style="margin:0;color:var(--text);">自动带上原文全部话题（最多 10 个）</label></div>
           </div>
           <div>
             <div class="switch-row"><input id="cfg_do_repost" type="checkbox" /><label for="cfg_do_repost" style="margin:0;color:var(--text);">执行转发</label></div>
@@ -223,6 +223,7 @@
           <div><label>每日参与上限</label><input id="cfg_daily_limit" type="number" /></div>
           <div><label>单轮最多参与条数</label><input id="cfg_max_per_run" type="number" /></div>
           <div><label>每关键词最大翻页数</label><input id="cfg_max_pages" type="number" min="1" max="20" /></div>
+          <div><label>搜索时间窗口（小时），老帖只要开奖未过仍可参与</label><input id="cfg_search_window" type="number" min="1" max="720" /></div>
           <div><label>微博发布时效限制（小时，未解析到开奖时间时生效）</label><input id="cfg_max_age" type="number" /></div>
           <div><label>最小随机间隔（秒）</label><input id="cfg_min_delay" type="number" /></div>
           <div><label>最大随机间隔（秒）</label><input id="cfg_max_delay" type="number" /></div>
@@ -487,6 +488,7 @@
       document.getElementById('cfg_daily_limit').value = c.daily_limit;
       document.getElementById('cfg_max_per_run').value = c.max_posts_per_run;
       document.getElementById('cfg_max_pages').value = c.max_search_pages;
+      document.getElementById('cfg_search_window').value = c.search_window_hours;
       document.getElementById('cfg_max_age').value = c.max_post_age_hours;
       document.getElementById('cfg_min_delay').value = c.min_delay_seconds;
       document.getElementById('cfg_max_delay').value = c.max_delay_seconds;
@@ -519,6 +521,7 @@
         daily_limit: Number(document.getElementById('cfg_daily_limit').value) || 40,
         max_posts_per_run: Number(document.getElementById('cfg_max_per_run').value) || 8,
         max_search_pages: Number(document.getElementById('cfg_max_pages').value) || 3,
+        search_window_hours: Number(document.getElementById('cfg_search_window').value) || 168,
         max_post_age_hours: Number(document.getElementById('cfg_max_age').value) || 48,
         min_delay_seconds: Number(document.getElementById('cfg_min_delay').value) || 30,
         max_delay_seconds: Number(document.getElementById('cfg_max_delay').value) || 120,

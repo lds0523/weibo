@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import unquote
 
 from bs4 import BeautifulSoup
 
 from app.config import BotSettings, SHANGHAI_TZ, now_shanghai
 
 MAX_EXTRA_FOLLOWS = 5
+MAX_TOPICS = 10
 EXCLUDED_FOLLOW_NAMES = {"微博抽奖平台"}
 
 FRIEND_TAG_REGEX = re.compile(
@@ -22,17 +24,10 @@ FRIEND_TAG_REGEX = re.compile(
 )
 
 TOPIC_REGEX = re.compile(r"#([^#\n]{1,40})#")
-
-GENERIC_TOPICS = {
-    "转发抽奖",
-    "抽奖",
-    "微博抽奖平台",
-    "转评抽",
-    "转评赞",
-    "粉丝福利",
-    "福利",
-    "宠粉",
-}
+HUATI_URL_REGEX = re.compile(
+    r"https?://(?:www\.)?huati\.weibo\.com/k/([^/?#\s]+)",
+    re.I,
+)
 
 LOTTERY_LINK_DOMAINS = (
     "lottery.media.weibo.com",
@@ -120,6 +115,7 @@ class WeiboPost:
     draw_time: datetime | None = None
     post_url: str = ""
     urls: list[str] = field(default_factory=list)
+    extra_topics: list[str] = field(default_factory=list)
     has_lottery_card: bool = False
     already_following: bool = False
 
@@ -685,33 +681,44 @@ def evaluate_post(
     return True, "符合抽奖条件"
 
 
-def extract_required_topics(text: str) -> list[str]:
-    """Extract hashtags that the lottery post likely asks participants to include."""
-    topics = TOPIC_REGEX.findall(text or "")
-    if not topics:
-        return []
-
-    # Check if the post explicitly asks to include a hashtag/topic
-    explicit_topic_hint = any(
-        hint in text for hint in ("带话题", "带#", "带 #", "加话题", "带上话题")
-    )
-
+def extract_required_topics(
+    text: str,
+    extra_topics: list[str] | None = None,
+    urls: list[str] | None = None,
+) -> list[str]:
+    """Extract unique hashtags from text (preferred), extra_topics, and huati URLs in order, up to MAX_TOPICS."""
     result: list[str] = []
-    for t in topics:
-        clean = t.strip()
-        if not clean:
-            continue
-        if clean in GENERIC_TOPICS and not explicit_topic_hint:
-            continue
-        tag = f"#{clean}#"
-        if tag not in result:
-            result.append(tag)
-        if len(result) >= 2:
-            break
+    seen: set[str] = set()
 
-    # If the post explicitly asks for a topic, include up to 2 topics;
-    # otherwise include at most 1 non-generic topic if present.
-    return result if explicit_topic_hint else result[:1]
+    def _add(raw_name: str) -> bool:
+        clean = raw_name.strip()
+        if not clean:
+            return False
+        tag = f"#{clean}#"
+        if tag in seen:
+            return False
+        seen.add(tag)
+        result.append(tag)
+        return len(result) >= MAX_TOPICS
+
+    for t in TOPIC_REGEX.findall(text or ""):
+        if _add(t):
+            return result
+
+    for item in extra_topics or []:
+        for t in TOPIC_REGEX.findall(item or ""):
+            if _add(t):
+                return result
+
+    for url in urls or []:
+        m = HUATI_URL_REGEX.search(url or "")
+        if not m:
+            continue
+        decoded = unquote(m.group(1)).strip().strip("#")
+        if decoded and _add(decoded):
+            return result
+
+    return result
 
 
 def requires_like(post_text: str, settings: BotSettings) -> bool:
@@ -723,6 +730,8 @@ def generate_comment_text(
     post_text: str,
     settings: BotSettings,
     rng: random.Random | None = None,
+    extra_topics: list[str] | None = None,
+    urls: list[str] | None = None,
 ) -> str:
     """Generate a natural, varied comment/repost text from the template pool."""
     r = rng or random
@@ -737,7 +746,9 @@ def generate_comment_text(
         parts.append(emoji)
 
     if settings.include_required_topics:
-        topics = extract_required_topics(post_text)
+        topics = extract_required_topics(
+            post_text, extra_topics=extra_topics, urls=urls
+        )
         if topics:
             parts.insert(0, " ".join(topics))
 

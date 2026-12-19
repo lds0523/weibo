@@ -155,8 +155,59 @@ def test_extract_topics_and_generate_comment():
     assert topics == ["#年末数码福利#"]
 
     comment = generate_comment_text(post_text, settings, rng=random.Random(42))
-    assert "#年末数码福利#" in comment
-    assert "来接好运啦！" in comment
+    assert comment == "#年末数码福利# 来接好运啦！ [锦鲤附体]"
+
+
+def test_extract_all_topics_without_hint_and_generic_kept():
+    settings = BotSettings(
+        comment_templates=["转发接好运！"],
+        random_emojis=["[锦鲤附体]"],
+        include_required_topics=True,
+    )
+    post_text = "#海信# #有爱科技也动情# #有爱来信# #转发抽奖# 转评抽送好礼 @微博抽奖平台"
+    topics = extract_required_topics(post_text)
+    assert topics == ["#海信#", "#有爱科技也动情#", "#有爱来信#", "#转发抽奖#"]
+
+    comment = generate_comment_text(post_text, settings, rng=random.Random(1))
+    assert comment == "#海信# #有爱科技也动情# #有爱来信# #转发抽奖# 转发接好运！ [锦鲤附体]"
+
+
+def test_extract_topics_dedup_supertopic_and_cap_at_10():
+    # Dedup preserving original order, including whitespace variant & supertopic format
+    post_text = "#海信# #抽奖# # 海信 # #海信[超话]# #抽奖# #微博抽奖平台#"
+    assert extract_required_topics(post_text) == [
+        "#海信#",
+        "#抽奖#",
+        "#海信[超话]#",
+        "#微博抽奖平台#",
+    ]
+
+    # Whitespace-only hashtags are ignored
+    assert extract_required_topics("测试 #   # #有效话题#") == ["#有效话题#"]
+
+    # More than 10 unique topics -> only keep first 10
+    many_topics = " ".join(f"#话题{i}#" for i in range(1, 14))
+    extracted = extract_required_topics(many_topics)
+    assert len(extracted) == 10
+    assert extracted == [f"#话题{i}#" for i in range(1, 11)]
+
+
+def test_generate_comment_topics_disabled_or_absent():
+    post_text = "#海信# #有爱科技也动情# #有爱来信# 转发抽奖 @微博抽奖平台"
+    off_settings = BotSettings(
+        comment_templates=["来接好运啦！"],
+        random_emojis=["[锦鲤附体]"],
+        include_required_topics=False,
+    )
+    assert generate_comment_text(post_text, off_settings, rng=random.Random(1)) == "来接好运啦！ [锦鲤附体]"
+
+    on_settings = BotSettings(
+        comment_templates=["来接好运啦！"],
+        random_emojis=["[锦鲤附体]"],
+        include_required_topics=True,
+    )
+    no_topic_post = "转发并评论抽一位送键盘 @微博抽奖平台"
+    assert generate_comment_text(no_topic_post, on_settings, rng=random.Random(1)) == "来接好运啦！ [锦鲤附体]"
 
 
 def test_default_like_and_legacy_settings_compat(tmp_path: Path):
@@ -459,11 +510,14 @@ class FakeWeiboClient:
         pages: dict[int, list[WeiboPost]] | None = None,
         uid_map: dict[str, str | Exception | None] | None = None,
         draw_times: dict[str, datetime | Exception | None] | None = None,
+        details: dict[str, WeiboPost | None] | None = None,
     ) -> None:
         self.pages = pages or {}
         self.uid_map = uid_map or {}
         self.draw_times = draw_times or {}
         self.searched_pages: list[tuple[str, int, int]] = []
+        self.detail_calls: list[str] = []
+        self.details = details or {}
         self.followed_uids: list[str] = []
         self.liked_mids: list[str] = []
         self.reposted_mids: list[str] = []
@@ -479,7 +533,8 @@ class FakeWeiboClient:
         return list(self.pages.get(page, []))
 
     async def fetch_post_detail(self, mid_or_mblogid: str) -> WeiboPost | None:
-        return None
+        self.detail_calls.append(str(mid_or_mblogid))
+        return self.details.get(str(mid_or_mblogid))
 
     async def fetch_lottery_draw_time(self, url: str) -> datetime | None:
         val = self.draw_times.get(url)
@@ -573,7 +628,7 @@ async def test_scheduler_pagination_finds_new_candidates_across_pages(
     assert res["seen_skipped"] == 2
     assert "已见跳过 2 条" in res["message"]
     assert [p[1] for p in client.searched_pages] == [1, 2, 3]
-    assert [p[2] for p in client.searched_pages] == [48, 48, 48]
+    assert [p[2] for p in client.searched_pages] == [168, 168, 168]
 
     # Verify dry_run log/record reflects default like
     posts = db.list_participated(status="dry_run")
@@ -767,3 +822,320 @@ async def test_weibo_client_uid_lookup_and_lottery_page_mock(
         2026, 12, 25, 20, 0
     )
     assert await client.fetch_lottery_draw_time("https://lottery.media.weibo.com/missing") is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_post_detail_longtext_and_url_struct_topics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    storage = tmp_path / "storage_state.json"
+    storage.write_text('{"cookies": [{"name": "SUB", "value": "valid_sub"}]}', encoding="utf-8")
+
+    longtext_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ajax/statuses/show":
+            req_id = request.url.params.get("id", "")
+            if req_id == "long_mblogid":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": 1,
+                        "mid": "5377412323345642",
+                        "mblogid": "long_mblogid",
+                        "isLongText": True,
+                        "text_raw": "锦湖轮胎福利活动，带话题",
+                        "user": {"id": 1001, "screen_name": "锦湖轮胎官方微博"},
+                        "url_struct": [
+                            {
+                                "short_url": "#转发抽奖[超话]#",
+                                "ori_url": "https://huati.weibo.com/k/转发抽奖",
+                                "url_title": "转发抽奖超话",
+                            },
+                            {
+                                "short_url": "http://t.cn/abc",
+                                "ori_url": "https://huati.weibo.com/43590",
+                                "url_title": "非话题链接",
+                            },
+                        ],
+                    },
+                )
+            if req_id == "fail_mid":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": 1,
+                        "mid": "900001",
+                        "isLongText": True,
+                        "text_raw": "截断正文 #保留话题#",
+                        "user": {"id": 1002, "screen_name": "测试号"},
+                    },
+                )
+            if req_id == "empty_mid":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": 1,
+                        "mid": "900002",
+                        "isLongText": True,
+                        "text_raw": "空长文回退 #原始话题#",
+                        "user": {"id": 1003, "screen_name": "测试号2"},
+                    },
+                )
+            if req_id == "login_mid":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": 1,
+                        "mid": "900003",
+                        "isLongText": True,
+                        "text_raw": "截断正文",
+                        "user": {"id": 1004, "screen_name": "测试号3"},
+                    },
+                )
+        if request.url.path == "/ajax/statuses/longtext":
+            req_id = request.url.params.get("id", "")
+            longtext_ids.append(req_id)
+            if req_id == "5377412323345642":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": 1,
+                        "data": {
+                            "longTextContent": "锦湖轮胎福利活动，带话题 #传奇米兰锦湖相见# 转发抽奖 @微博抽奖平台"
+                        },
+                    },
+                )
+            if req_id == "900001":
+                return httpx.Response(500, text="server error")
+            if req_id == "900002":
+                return httpx.Response(200, json={"ok": 1, "data": {"longTextContent": "   "}})
+            if req_id == "900003":
+                return httpx.Response(200, json={"ok": 0, "msg": "登录已过期"})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    client = WeiboWebClient(storage_path=storage)
+    monkeypatch.setattr(client, "_client", lambda: httpx.AsyncClient(transport=transport))
+
+    # 1) Long text fetched with numeric mid, full text & url_struct topic extracted
+    post = await client.fetch_post_detail("long_mblogid")
+    assert post is not None
+    assert longtext_ids == ["5377412323345642"]
+    assert post.text == "锦湖轮胎福利活动，带话题 #传奇米兰锦湖相见# 转发抽奖 @微博抽奖平台"
+    assert post.extra_topics == ["#转发抽奖[超话]#"]
+    topics = extract_required_topics(post.text, extra_topics=post.extra_topics, urls=post.urls)
+    assert topics == ["#传奇米兰锦湖相见#", "#转发抽奖[超话]#", "#转发抽奖#"]
+
+    # 2) Long text HTTP failure falls back to truncated text_raw without raising
+    fallback_post = await client.fetch_post_detail("fail_mid")
+    assert fallback_post is not None
+    assert fallback_post.text == "截断正文 #保留话题#"
+    assert extract_required_topics(fallback_post.text) == ["#保留话题#"]
+
+    # 3) Empty longTextContent falls back to text_raw
+    empty_post = await client.fetch_post_detail("empty_mid")
+    assert empty_post is not None
+    assert empty_post.text == "空长文回退 #原始话题#"
+
+    # 4) SessionExpiredError in longtext still propagates
+    with pytest.raises(SessionExpiredError):
+        await client.fetch_post_detail("login_mid")
+
+
+def test_extract_topics_huati_url_fallback_and_dedup():
+    settings = BotSettings(
+        comment_templates=["来接好运啦！"],
+        random_emojis=["[锦鲤附体]"],
+        include_required_topics=True,
+    )
+
+    # No # in text, huati /k/ links (raw & URL-encoded) included; numeric ID link ignored
+    urls = [
+        "https://huati.weibo.com/43590",
+        "https://huati.weibo.com/k/转发抽奖",
+        "https://huati.weibo.com/k/%E4%BC%A0%E5%A5%87%E7%B1%B3%E5%85%B0?from=501",
+        "https://huati.weibo.com/k/",
+    ]
+    comment = generate_comment_text(
+        "转发抽一位送好礼 @微博抽奖平台",
+        settings,
+        rng=random.Random(1),
+        urls=urls,
+    )
+    assert comment == "#转发抽奖# #传奇米兰# 来接好运啦！ [锦鲤附体]"
+
+    # Same topic already in text -> no duplicate, body topics stay first
+    topics = extract_required_topics(
+        "#正文话题# 转发抽奖 #传奇米兰#",
+        extra_topics=["#正文话题#", "#补充话题#"],
+        urls=[
+            "https://huati.weibo.com/k/传奇米兰",
+            "https://huati.weibo.com/k/补充话题",
+            "https://huati.weibo.com/k/链接话题",
+            "https://huati.weibo.com/43590",
+        ],
+    )
+    assert topics == ["#正文话题#", "#传奇米兰#", "#补充话题#", "#链接话题#"]
+
+    # Combined cap across text + extra_topics + urls stays at 10
+    many = extract_required_topics(
+        " ".join(f"#T{i}#" for i in range(1, 7)),
+        extra_topics=[f"#E{i}#" for i in range(1, 4)],
+        urls=[f"https://huati.weibo.com/k/U{i}" for i in range(1, 5)],
+    )
+    assert len(many) == 10
+    assert many == [
+        "#T1#",
+        "#T2#",
+        "#T3#",
+        "#T4#",
+        "#T5#",
+        "#T6#",
+        "#E1#",
+        "#E2#",
+        "#E3#",
+        "#U1#",
+    ]
+
+
+def test_search_window_hours_default_and_legacy_settings_compat(tmp_path: Path):
+    settings = BotSettings()
+    assert settings.search_window_hours == 168
+
+    # Old persisted settings missing the new field fall back to 168
+    legacy_payload = settings.to_dict()
+    legacy_payload.pop("search_window_hours")
+    db = Database(db_path=tmp_path / "legacy_settings.db")
+    db.set_kv("bot_settings", legacy_payload)
+    loaded = db.load_settings()
+    assert loaded.search_window_hours == 168
+    assert loaded.max_post_age_hours == 48
+
+
+def test_default_search_keywords_include_platform_and_broad_terms():
+    keywords = BotSettings().search_keywords
+    for kw in [
+        "转发抽奖 @微博抽奖平台",
+        "转评抽 @微博抽奖平台",
+        "抽一位 微博抽奖平台",
+        "抽奖详情 转发",
+        "每日一抽",
+        "转发抽奖",
+        "转评抽",
+    ]:
+        assert kw in keywords
+
+
+def test_evaluate_post_future_draw_ignores_48h_age_limit():
+    settings = BotSettings()
+    now = _sh(2026, 12, 20, 12, 0)
+    old_with_future_draw = WeiboPost(
+        mid="old_future",
+        text="12月15日发的抽奖 12月25日开奖 @微博抽奖平台",
+        created_at=now - timedelta(days=5),
+        draw_time=now + timedelta(days=5),
+    )
+    ok, _ = evaluate_post(old_with_future_draw, settings, now=now)
+    assert ok is True
+
+    old_without_draw = WeiboPost(
+        mid="old_nodraw",
+        text="转发抽奖 @微博抽奖平台",
+        created_at=now - timedelta(hours=50),
+    )
+    ok2, reason2 = evaluate_post(old_without_draw, settings, now=now)
+    assert ok2 is False
+    assert "时效" in reason2
+
+
+@pytest.mark.asyncio
+async def test_scheduler_uses_search_window_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    async def fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.scheduler.asyncio.sleep", fast_sleep)
+
+    db = Database(db_path=tmp_path / "sched_window.db")
+    db.save_settings(
+        BotSettings(
+            enabled=True,
+            dry_run=True,
+            search_keywords=["kw"],
+            max_search_pages=1,
+            max_post_age_hours=24,
+            search_window_hours=72,
+        )
+    )
+    client = FakeWeiboClient()
+    scheduler = BotScheduler(db=db, client=client, notifier=PushDeerNotifier())  # type: ignore[arg-type]
+    res = await scheduler.run_lottery_cycle(force=True)
+    assert res["status"] == "ok"
+    assert client.searched_pages == [("kw", 1, 72)]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_prefilter_skips_unmarked_posts_before_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    async def fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.scheduler.asyncio.sleep", fast_sleep)
+
+    db = Database(db_path=tmp_path / "sched_prefilter.db")
+    db.save_settings(
+        BotSettings(
+            enabled=True,
+            dry_run=True,
+            search_keywords=["kw"],
+            max_search_pages=1,
+            require_official_marker=True,
+        )
+    )
+    now = datetime.now(SHANGHAI_TZ)
+    future_draw = now + timedelta(days=1)
+    post_no_marker = WeiboPost(
+        mid="no_marker",
+        text="每日一抽 转发抽奖 送礼物",
+        created_at=now - timedelta(hours=1),
+        urls=["https://weibo.com/123/abc"],
+    )
+    post_lottery_url = WeiboPost(
+        mid="lottery_url",
+        text="转发抽奖",
+        created_at=now - timedelta(hours=1),
+        urls=["https://lottery.weibo.com/detail/1"],
+    )
+    post_text_marker = WeiboPost(
+        mid="text_marker",
+        text="转发抽奖 @微博抽奖平台",
+        created_at=now - timedelta(hours=1),
+    )
+    client = FakeWeiboClient(
+        pages={1: [post_no_marker, post_lottery_url, post_text_marker]},
+        details={
+            "lottery_url": WeiboPost(
+                mid="lottery_url",
+                text="转发抽奖 抽奖详情",
+                draw_time=future_draw,
+                has_lottery_card=True,
+            )
+        },
+    )
+    scheduler = BotScheduler(db=db, client=client, notifier=PushDeerNotifier())  # type: ignore[arg-type]
+    res = await scheduler.run_lottery_cycle(force=True)
+
+    assert res["status"] == "ok"
+    assert res["processed"] == 2
+    assert res["skipped"] == 1
+    assert "no_marker" not in client.detail_calls
+    assert "lottery_url" in client.detail_calls
+    assert "text_marker" in client.detail_calls
+
+    skipped = db.list_participated(status="skipped")
+    assert len(skipped) == 1
+    assert skipped[0]["mid"] == "no_marker"
+    assert "搜索阶段无官方抽奖标识" in skipped[0]["reason"]
