@@ -321,7 +321,11 @@ class BotScheduler:
                                     for u in post.urls
                                     for domain in LOTTERY_LINK_DOMAINS
                                 )
-                                if not has_official_marker and not has_lottery_link:
+                                has_short_link = any(
+                                    (u or "").strip().lower().startswith(("http://t.cn/", "https://t.cn/"))
+                                    for u in post.urls
+                                )
+                                if not has_official_marker and not has_lottery_link and not has_short_link:
                                     skipped_this_run += 1
                                     self.db.record_post(
                                         mid=post.mid,

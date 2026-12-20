@@ -1159,6 +1159,117 @@ async def test_scheduler_prefilter_skips_unmarked_posts_before_detail(
     assert "搜索阶段无官方抽奖标识" in skipped[0]["reason"]
 
 
+@pytest.mark.asyncio
+async def test_scheduler_prefilter_allows_tcn_short_links_to_fetch_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    async def fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.scheduler.asyncio.sleep", fast_sleep)
+
+    db = Database(db_path=tmp_path / "sched_prefilter_tcn.db")
+    db.save_settings(
+        BotSettings(
+            enabled=True,
+            dry_run=True,
+            search_keywords=["kw"],
+            max_search_pages=1,
+            require_official_marker=True,
+        )
+    )
+    # Already-seen post with t.cn link must still be skipped before prefilter/detail
+    db.record_post(mid="seen_tcn", status="success")
+
+    now = datetime.now(SHANGHAI_TZ)
+    future_draw = now + timedelta(days=1)
+
+    post_seen_tcn = WeiboPost(
+        mid="seen_tcn",
+        text="转发抽奖",
+        created_at=now - timedelta(hours=1),
+        urls=["http://t.cn/SEEN1234"],
+    )
+    post_http_tcn_lottery = WeiboPost(
+        mid="tcn_http_lottery",
+        text="转发抽扫地机一台！",
+        created_at=now - timedelta(hours=1),
+        urls=["http://t.cn/AXQXbvcg"],
+    )
+    post_https_tcn_non_lottery = WeiboPost(
+        mid="tcn_https_normal",
+        text="新品评测链接分享",
+        created_at=now - timedelta(hours=1),
+        urls=["https://t.cn/NORMAL99"],
+    )
+    post_no_marker_no_tcn = WeiboPost(
+        mid="no_marker_no_tcn",
+        text="普通转发福利活动",
+        created_at=now - timedelta(hours=1),
+        urls=["https://weibo.com/123/abc", "https://not.cn/fake"],
+    )
+    post_official_marker = WeiboPost(
+        mid="has_official",
+        text="转发抽奖 @微博抽奖平台",
+        created_at=now - timedelta(hours=1),
+        reposts_count=10,
+    )
+
+    client = FakeWeiboClient(
+        pages={
+            1: [
+                post_seen_tcn,
+                post_http_tcn_lottery,
+                post_https_tcn_non_lottery,
+                post_no_marker_no_tcn,
+                post_official_marker,
+            ]
+        },
+        details={
+            "tcn_http_lottery": WeiboPost(
+                mid="tcn_http_lottery",
+                text="转发抽扫地机一台！",
+                created_at=now - timedelta(hours=1),
+                draw_time=future_draw,
+                urls=["https://lottery.media.weibo.com/lottery/h5/history/list?mid=tcn_http_lottery"],
+                has_lottery_card=True,
+                reposts_count=20,
+            ),
+            "tcn_https_normal": WeiboPost(
+                mid="tcn_https_normal",
+                text="新品评测链接分享",
+                created_at=now - timedelta(hours=1),
+                urls=["https://example.com/review"],
+                has_lottery_card=False,
+                reposts_count=20,
+            ),
+        },
+    )
+
+    scheduler = BotScheduler(db=db, client=client, notifier=PushDeerNotifier())  # type: ignore[arg-type]
+    res = await scheduler.run_lottery_cycle(force=True)
+
+    assert res["status"] == "ok"
+    assert res["seen_skipped"] == 1
+    assert res["processed"] == 2
+    assert res["skipped"] == 2
+
+    # t.cn candidates and official-marker candidate enter detail fetch; seen & unmarked-without-tcn do not
+    assert "seen_tcn" not in client.detail_calls
+    assert "no_marker_no_tcn" not in client.detail_calls
+    assert "tcn_http_lottery" in client.detail_calls
+    assert "tcn_https_normal" in client.detail_calls
+    assert "has_official" in client.detail_calls
+
+    dry_run_mids = {p["mid"] for p in db.list_participated(status="dry_run")}
+    assert dry_run_mids == {"tcn_http_lottery", "has_official"}
+
+    skipped_by_mid = {p["mid"]: p["reason"] for p in db.list_participated(status="skipped")}
+    assert set(skipped_by_mid.keys()) == {"no_marker_no_tcn", "tcn_https_normal"}
+    assert "搜索阶段无官方抽奖标识" in skipped_by_mid["no_marker_no_tcn"]
+    assert "未包含官方抽奖标识" in skipped_by_mid["tcn_https_normal"]
+
+
 def test_evaluate_post_filters_low_engagement_and_reports_counts():
     settings = BotSettings()
     now = _sh(2026, 12, 18, 12, 0)
