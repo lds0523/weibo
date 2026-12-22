@@ -122,6 +122,20 @@ def pick_topic(
     return topics[step % len(topics)]
 
 
+def _resolve_style(
+    now: datetime | None = None,
+    recent_contents: list[str] | None = None,
+    style: str | None = None,
+) -> tuple[datetime, list[str], str]:
+    """Resolve normalized Shanghai time, sanitized recent contents, and effective style."""
+    dt = _to_shanghai(now)
+    recent = [c.strip() for c in (recent_contents or []) if c and c.strip()][:10]
+    chosen_style = (style or "").strip() or pick_style(dt, len(recent))
+    if chosen_style not in STYLE_TOPICS:
+        chosen_style = pick_style(dt, len(recent))
+    return dt, recent, chosen_style
+
+
 def build_prompt(
     now: datetime | None = None,
     recent_contents: list[str] | None = None,
@@ -129,11 +143,9 @@ def build_prompt(
     style: str | None = None,
 ) -> list[dict[str, str]]:
     """Build OpenAI-compatible chat messages for generating one original daily Weibo post."""
-    dt = _to_shanghai(now)
-    recent = [c.strip() for c in (recent_contents or []) if c and c.strip()][:10]
-    chosen_style = (style or "").strip() or pick_style(dt, len(recent))
-    if chosen_style not in STYLE_TOPICS:
-        chosen_style = pick_style(dt, len(recent))
+    dt, recent, chosen_style = _resolve_style(
+        now=now, recent_contents=recent_contents, style=style
+    )
     chosen_topic = (topic or "").strip() or pick_topic(dt, len(recent), style=chosen_style)
     weekday_str = WEEKDAY_CN[dt.weekday()]
     date_context = f"{dt.year}年{dt.month}月{dt.day}日 {weekday_str}"
@@ -155,14 +167,15 @@ def build_prompt(
     else:
         system_msg = (
             "你是一个普通中文微博用户，本次需要写一条【搞笑文案】风格的原创微博。"
-            "口吻偏向搞笑段子、自嘲、打工人/生活吐槽、反转梗，口语化，像随手发的段子。"
-            "不要写成文艺小清新、治愈系或岁月静好日常风。"
+            "口语短平快，像随手发的段子，字数尽量控制在30-60字。"
+            "笑点来自自嘲、反转或生活真相；不要堆比喻、不要文艺腔、不要硬凑网络热梗。"
             "你只输出一条可直接发布的微博正文，不要输出解释、前缀、序号、引号或 Markdown 格式。"
         )
         style_guidance = (
-            "本次风格要求：【搞笑文案】——搞笑段子、自嘲、打工人/生活吐槽、反转梗，口语化自然，像随手发的段子；"
-            "轻松有梗、不要说教或低俗擦边；"
-            "禁止写成文艺治愈日常风（如听黑胶喝咖啡好治愈这类）。"
+            "本次风格要求：【搞笑文案】——口语短平快、30-60字，像随手发的日常段子；"
+            "笑点来自自嘲/反转/生活真相，不要堆比喻、不要文艺腔、不要硬凑网络热梗，也不要说教或低俗擦边；"
+            "参考感觉示例（仅参考节奏和口吻，不要照抄）："
+            "「闹钟响了八遍我都没起，最后是被自己定的第八个闹钟备注气醒的，备注写着：再不起扣钱。」"
         )
 
     style_topic_pool = "/".join(STYLE_TOPICS[chosen_style])
@@ -340,41 +353,68 @@ class AIPoster:
         recent_contents: list[str] | None = None,
         now: datetime | None = None,
         topic: str | None = None,
+        style: str | None = None,
     ) -> tuple[str, str]:
-        """Generate a valid original post, falling back to secondary API on primary failure."""
-        messages = build_prompt(now=now, recent_contents=recent_contents, topic=topic)
+        """Generate a valid original post, routing preferred endpoint by style with automatic failover."""
+        _, _, chosen_style = _resolve_style(
+            now=now, recent_contents=recent_contents, style=style
+        )
+        messages = build_prompt(
+            now=now,
+            recent_contents=recent_contents,
+            topic=topic,
+            style=chosen_style,
+        )
 
         primary_key = os.getenv("AI_POST_API_KEY", "").strip()
         fallback_key = os.getenv("AI_POST_FALLBACK_API_KEY", "").strip()
 
+        primary_endpoint = (
+            settings.ai_post_api_base,
+            settings.ai_post_model,
+            primary_key,
+            "主",
+        )
+        fallback_endpoint = (
+            settings.ai_post_fallback_api_base,
+            settings.ai_post_fallback_model,
+            fallback_key,
+            "备用",
+        )
+
+        # Routing semantics: 主接口=伤痛首选，备用接口=搞笑首选；首选失败自动切另一个
+        if chosen_style == STYLE_FUNNY:
+            endpoints = [fallback_endpoint, primary_endpoint]
+        else:
+            endpoints = [primary_endpoint, fallback_endpoint]
+
         errors: list[str] = []
-
-        try:
-            content = await self._call_endpoint(
-                api_base=settings.ai_post_api_base,
-                model=settings.ai_post_model,
-                api_key=primary_key,
-                messages=messages,
-                label="主",
-            )
-            return content, settings.ai_post_model
-        except Exception as exc:
-            logger.warning("AI primary endpoint failed (%s): %s", settings.ai_post_model, exc)
-            errors.append(str(exc))
-
-        try:
-            content = await self._call_endpoint(
-                api_base=settings.ai_post_fallback_api_base,
-                model=settings.ai_post_fallback_model,
-                api_key=fallback_key,
-                messages=messages,
-                label="备用",
-            )
-            return content, settings.ai_post_fallback_model
-        except Exception as exc:
-            logger.warning(
-                "AI fallback endpoint failed (%s): %s", settings.ai_post_fallback_model, exc
-            )
-            errors.append(str(exc))
+        for idx, (api_base, model, api_key, label) in enumerate(endpoints):
+            try:
+                content = await self._call_endpoint(
+                    api_base=api_base,
+                    model=model,
+                    api_key=api_key,
+                    messages=messages,
+                    label=label,
+                )
+                logger.info(
+                    "AI post generated via %s endpoint (style=%s, model=%s)",
+                    label,
+                    chosen_style,
+                    model,
+                )
+                return content, model
+            except Exception as exc:
+                role = "preferred" if idx == 0 else "failover"
+                logger.warning(
+                    "AI %s (%s) endpoint failed (style=%s, model=%s): %s",
+                    role,
+                    label,
+                    chosen_style,
+                    model,
+                    exc,
+                )
+                errors.append(str(exc))
 
         raise RuntimeError("；".join(errors))
