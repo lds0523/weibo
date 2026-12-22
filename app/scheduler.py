@@ -904,7 +904,7 @@ class BotScheduler:
             self.db.add_log(
                 "INFO",
                 "ai_post",
-                f"原创微博发布成功（{model_used}, mid={mid or '-'}）：{content}",
+                f"AI 原创微博发布成功（{model_used}, mid={mid or '-'}）：{content}",
             )
             return {
                 "status": "ok",

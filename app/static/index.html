@@ -204,7 +204,7 @@
 
       <div class="card">
         <h3>AI 原创微博自动发布</h3>
-        <p style="color:var(--muted);font-size:13px;margin-top:0;">每天在活跃时段内按随机计划自动发布原创日常微博，避免主页全是抽奖转发。API Key 仅从服务端环境变量 <code>AI_POST_API_KEY</code> / <code>AI_POST_FALLBACK_API_KEY</code> 读取。</p>
+        <p style="color:var(--muted);font-size:13px;margin-top:0;">每天在活跃时段内按随机计划自动发布原创微博（伤痛文案 / 搞笑文案轮换），避免主页全是抽奖转发。两种风格均首选备用接口生成，失败自动切换主接口作故障备用；API Key 仅从服务端环境变量 <code>AI_POST_FALLBACK_API_KEY</code>（备用接口/首选生成）与 <code>AI_POST_API_KEY</code>（主接口/故障备用）读取。</p>
         <div class="switch-row" style="margin-bottom:12px;">
           <input id="cfg_ai_post_enabled" type="checkbox" />
           <label for="cfg_ai_post_enabled" style="margin:0;color:var(--text);">启用 AI 原创微博自动发布</label>
@@ -212,8 +212,8 @@
         <div class="form-grid">
           <div><label>每天最少条数（1-5）</label><input id="cfg_ai_post_min" type="number" min="1" max="5" /></div>
           <div><label>每天最多条数（1-5）</label><input id="cfg_ai_post_max" type="number" min="1" max="5" /></div>
-          <div><label>主接口模型名</label><input id="cfg_ai_post_model" placeholder="global:deepseek-v4.1-flash" /></div>
-          <div><label>备用接口模型名</label><input id="cfg_ai_post_fallback_model" placeholder="Qwen/Qwen2.5-7B-Instruct" /></div>
+          <div><label>备用接口模型名（首选生成）</label><input id="cfg_ai_post_fallback_model" placeholder="Qwen/Qwen2.5-7B-Instruct" /></div>
+          <div><label>主接口模型名（故障备用）</label><input id="cfg_ai_post_model" placeholder="global:deepseek-v4.1-flash" /></div>
         </div>
         <div style="margin-top:10px;" class="btn-row">
           <button class="btn btn-sec" onclick="triggerAiPostNow()">立即发一条原创</button>

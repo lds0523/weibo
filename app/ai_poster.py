@@ -18,12 +18,13 @@ STYLES: tuple[str, ...] = (STYLE_SAD, STYLE_FUNNY)
 
 STYLE_TOPICS: dict[str, tuple[str, ...]] = {
     STYLE_SAD: (
-        "感情遗憾",
-        "青春回忆",
-        "城市夜晚",
-        "错过与告别",
-        "孤独心事",
-        "人际渐远",
+        "错过",
+        "告别",
+        "旧物",
+        "婚礼重逢",
+        "异地",
+        "暗恋无果",
+        "前任痕迹",
     ),
     STYLE_FUNNY: (
         "打工人日常",
@@ -154,15 +155,19 @@ def build_prompt(
     if chosen_style == STYLE_SAD:
         system_msg = (
             "你是一个普通中文微博用户，本次需要写一条【伤痛文案】风格的原创微博。"
-            "口吻偏向伤感、emo、遗憾、错过、深夜emo文学，但保持伤感但克制，"
-            "严禁低俗、严禁自残自杀相关内容、不要丧到极端。"
-            "不要写成文艺小清新、治愈系或岁月静好日常风。"
+            "定位为爱情遗憾伤痛文学，小众一点，像文学作品里摘出来的一句，克制、具体、有画面，不要堆形容词，"
+            "字数尽量控制在30-60字。"
+            "不要烂大街网红伤感语录，不要鸡汤，不要文艺治愈日常风。"
+            "严禁低俗、严禁自残自杀相关内容、不要极端绝望，保持伤感但克制。"
             "你只输出一条可直接发布的微博正文，不要输出解释、前缀、序号、引号或 Markdown 格式。"
         )
         style_guidance = (
-            "本次风格要求：【伤痛文案】——伤感、emo、遗憾、错过、深夜emo文学口吻，情绪克制有共鸣；"
-            "安全边界：严禁低俗内容、严禁任何自残/自杀/轻生相关表达、不要丧到极端或宣扬绝望，控制在「伤感但克制」；"
-            "禁止写成文艺治愈日常风（如听黑胶喝咖啡好治愈这类）。"
+            "本次风格要求：【伤痛文案】——爱情遗憾伤痛文学，小众一点，像文学作品里摘出来的一句，"
+            "克制、具体、有画面，不要堆形容词，字数尽量控制在30-60字；"
+            "不要烂大街网红伤感语录、不要鸡汤、不要文艺治愈日常风；"
+            "安全边界：严禁低俗内容、严禁任何自残/自杀/轻生相关表达、不要极端绝望，保持「伤感但克制」；"
+            "参考感觉示例（仅参考克制质感与画面感，不要照抄）："
+            "「他走后第三年，碗柜里那副筷子我还是没拆封，只是每次开柜门，都先摸一下。」"
         )
     else:
         system_msg = (
@@ -249,7 +254,11 @@ def sanitize_content(raw: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def is_content_valid(content: str) -> tuple[bool, str]:
+def is_content_valid(
+    content: str,
+    *,
+    max_length: int = MAX_CONTENT_LENGTH,
+) -> tuple[bool, str]:
     """Validate sanitized Weibo post content against length and forbidden-content rules."""
     text = (content or "").strip()
     if not text:
@@ -258,8 +267,8 @@ def is_content_valid(content: str) -> tuple[bool, str]:
     length = len(text)
     if length < MIN_CONTENT_LENGTH:
         return False, f"内容过短（{length}字，要求至少{MIN_CONTENT_LENGTH}字）"
-    if length > MAX_CONTENT_LENGTH:
-        return False, f"内容过长（{length}字，要求不超过{MAX_CONTENT_LENGTH}字）"
+    if length > max_length:
+        return False, f"内容过长（{length}字，要求不超过{max_length}字）"
 
     lower = text.lower()
     for word in FORBIDDEN_WORDS:
@@ -355,10 +364,12 @@ class AIPoster:
         topic: str | None = None,
         style: str | None = None,
     ) -> tuple[str, str]:
-        """Generate a valid original post, routing preferred endpoint by style with automatic failover."""
+        """Generate a valid original post: both styles prefer the fallback endpoint
+        (e.g. DeepSeek) with automatic failover to the primary endpoint."""
         _, _, chosen_style = _resolve_style(
             now=now, recent_contents=recent_contents, style=style
         )
+
         messages = build_prompt(
             now=now,
             recent_contents=recent_contents,
@@ -382,11 +393,8 @@ class AIPoster:
             "备用",
         )
 
-        # Routing semantics: 主接口=伤痛首选，备用接口=搞笑首选；首选失败自动切另一个
-        if chosen_style == STYLE_FUNNY:
-            endpoints = [fallback_endpoint, primary_endpoint]
-        else:
-            endpoints = [primary_endpoint, fallback_endpoint]
+        # Routing semantics: 备用接口=首选生成（如 DeepSeek），主接口=故障备用；首选失败自动切主接口
+        endpoints = [fallback_endpoint, primary_endpoint]
 
         errors: list[str] = []
         for idx, (api_base, model, api_key, label) in enumerate(endpoints):

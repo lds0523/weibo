@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from app.ai_poster import (
     AIPoster,
+    MAX_CONTENT_LENGTH,
     STYLE_FUNNY,
     STYLE_SAD,
     STYLE_TOPICS,
@@ -1516,17 +1517,26 @@ def test_ai_poster_style_rotation_time_period_and_safety():
     assert pick_style(day1, recent_count=0) != pick_style(day2, recent_count=0)
 
     # Topics match the chosen style and rotate across multiple posts
+    assert STYLE_TOPICS[STYLE_SAD] == (
+        "错过",
+        "告别",
+        "旧物",
+        "婚礼重逢",
+        "异地",
+        "暗恋无果",
+        "前任痕迹",
+    )
     sad_topics = {
         pick_topic(day1, recent_count=i, style=STYLE_SAD)
-        for i in range(0, 12, 2)
+        for i in range(0, 14, 2)
     }
     funny_topics = {
         pick_topic(day1, recent_count=i, style=STYLE_FUNNY)
         for i in range(1, 12, 2)
     }
-    assert sad_topics.issubset(set(STYLE_TOPICS[STYLE_SAD]))
+    assert sad_topics == set(STYLE_TOPICS[STYLE_SAD])
     assert funny_topics.issubset(set(STYLE_TOPICS[STYLE_FUNNY]))
-    assert len(sad_topics) >= 3
+    assert len(sad_topics) == 7
     assert len(funny_topics) >= 3
 
     # 2) Time period covers all 8 Beijing time periods and converts non-Beijing timezones
@@ -1558,9 +1568,20 @@ def test_ai_poster_style_rotation_time_period_and_safety():
     assert "不要直接报几点" in sad_user
     assert "早上说晚安" in sad_user
     assert "晚上说早安" in sad_user
-    # Safety boundary for sad style (no self-harm / suicide, restrained sadness)
+    # New sad style literary phrasing & reference example
+    assert "爱情遗憾伤痛文学" in sad_sys and "爱情遗憾伤痛文学" in sad_user
+    assert "小众一点" in sad_sys and "小众一点" in sad_user
+    assert "不要烂大街网红伤感语录" in sad_sys and "不要烂大街网红伤感语录" in sad_user
+    assert "不要鸡汤" in sad_sys and "不要鸡汤" in sad_user
+    assert "像文学作品里摘出来的一句" in sad_sys and "像文学作品里摘出来的一句" in sad_user
+    assert "不要堆形容词" in sad_sys and "不要堆形容词" in sad_user
+    assert "30-60字" in sad_sys and "30-60字" in sad_user
+    assert "他走后第三年，碗柜里那副筷子我还是没拆封，只是每次开柜门，都先摸一下。" in sad_user
+    assert "不要照抄" in sad_user
+    # Safety boundary for sad style (no self-harm / suicide / extreme despair, restrained sadness)
     assert "自残" in sad_user and "自杀" in sad_user
-    assert "伤感但克制" in sad_user
+    assert "极端绝望" in sad_sys and "极端绝望" in sad_user
+    assert "伤感但克制" in sad_sys and "伤感但克制" in sad_user
     assert "自残" in sad_sys
 
     funny_msgs = build_prompt(now=_sh(2026, 12, 23, 8, 20), style=STYLE_FUNNY)
@@ -1647,92 +1668,91 @@ async def test_ai_poster_primary_fallback_and_key_not_leaked(
         ai_post_fallback_model="fallback-model",
     )
 
-    valid_primary = "傍晚下班路过街角面包店，刚出炉的黄油香气太治愈了，顺手买了一个带回家。"
-    valid_fallback = "今天晚风很舒服，吃完晚饭在小区慢走了半小时，听完两首老歌整个人放松不少。"
+    valid_fallback = "他走后第三年，阳台上那盆薄荷早就枯了，浇水壶却一直没挪过地方。"
+    valid_primary = "傍晚下班路过街角面包店，刚出炉的黄油香气让人想起以前一起等车的时候。"
 
-    # Use a timestamp that deterministically picks STYLE_SAD (primary preferred, fallback secondary)
     sad_now = _sh(2026, 12, 24, 12, 0)
     assert pick_style(sad_now, 0) == STYLE_SAD
 
-    # Case 1: Sad style prefers primary and succeeds
+    # Case 1: Preferred (fallback) endpoint succeeds
     calls: list[str] = []
 
     def handler_ok(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.host)
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": f'"{valid_primary}"'}}]},
+            json={"choices": [{"message": {"content": f'"{valid_fallback}"'}}]},
         )
 
     poster_ok = AIPoster(
-        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_ok))
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_ok)),
     )
     content, model = await poster_ok.generate(settings, now=sad_now)
-    assert content == valid_primary
-    assert model == "primary-model"
-    assert calls == ["primary.test"]
+    assert content == valid_fallback
+    assert model == "fallback-model"
+    assert calls == ["fallback.test"]
 
-    # Case 2: Sad style primary HTTP 500 -> fallback succeeds
+    # Case 2: Preferred (fallback) HTTP 500 -> primary failover succeeds
     calls2: list[str] = []
 
     def handler_500(request: httpx.Request) -> httpx.Response:
         calls2.append(request.url.host)
-        if request.url.host == "primary.test":
+        if request.url.host == "fallback.test":
             return httpx.Response(500, text="internal error")
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": valid_fallback}}]},
+            json={"choices": [{"message": {"content": valid_primary}}]},
         )
 
     poster_500 = AIPoster(
-        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_500))
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_500)),
     )
     content2, model2 = await poster_500.generate(settings, now=sad_now)
-    assert content2 == valid_fallback
-    assert model2 == "fallback-model"
-    assert calls2 == ["primary.test", "fallback.test"]
+    assert content2 == valid_primary
+    assert model2 == "primary-model"
+    assert calls2 == ["fallback.test", "primary.test"]
 
-    # Case 3: Sad style primary timeout -> fallback succeeds
+    # Case 3: Preferred (fallback) timeout -> primary failover succeeds
     def handler_timeout(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "primary.test":
+        if request.url.host == "fallback.test":
             raise httpx.ReadTimeout("timed out", request=request)
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": valid_fallback}}]},
+            json={"choices": [{"message": {"content": valid_primary}}]},
         )
 
     poster_timeout = AIPoster(
-        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_timeout))
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_timeout)),
     )
     content3, model3 = await poster_timeout.generate(settings, now=sad_now)
-    assert content3 == valid_fallback
-    assert model3 == "fallback-model"
+    assert content3 == valid_primary
+    assert model3 == "primary-model"
 
-    # Case 4: Sad style primary returns forbidden content -> fallback succeeds
+    # Case 4: Preferred (fallback) returns forbidden content -> primary failover succeeds
     def handler_invalid(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "primary.test":
+        if request.url.host == "fallback.test":
             return httpx.Response(
                 200,
                 json={"choices": [{"message": {"content": "快来转发抽奖赢大奖，关注我每天抽红包！"}}]},
             )
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": valid_fallback}}]},
+            json={"choices": [{"message": {"content": valid_primary}}]},
         )
 
     poster_invalid = AIPoster(
-        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_invalid))
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_invalid)),
     )
     content4, model4 = await poster_invalid.generate(settings, now=sad_now)
-    assert content4 == valid_fallback
-    assert model4 == "fallback-model"
+    assert content4 == valid_primary
+    assert model4 == "primary-model"
 
     # Case 5: Both fail -> raises RuntimeError without leaking API keys
     def handler_both_fail(request: httpx.Request) -> httpx.Response:
         return httpx.Response(503, text="service unavailable")
 
     poster_fail = AIPoster(
-        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_both_fail))
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_both_fail)),
     )
     with pytest.raises(RuntimeError) as exc_info:
         await poster_fail.generate(settings, now=sad_now)
@@ -1745,18 +1765,18 @@ async def test_ai_poster_primary_fallback_and_key_not_leaked(
 async def test_ai_poster_style_based_model_routing(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setenv("AI_POST_API_KEY", "sk-sad-primary")
-    monkeypatch.setenv("AI_POST_FALLBACK_API_KEY", "sk-funny-fallback")
+    monkeypatch.setenv("AI_POST_API_KEY", "sk-failover-primary")
+    monkeypatch.setenv("AI_POST_FALLBACK_API_KEY", "sk-preferred-fallback")
 
     settings = BotSettings(
-        ai_post_api_base="https://sad-primary.test/v1",
-        ai_post_model="custom-sad-model",
-        ai_post_fallback_api_base="https://funny-fallback.test/v1",
-        ai_post_fallback_model="custom-funny-model",
+        ai_post_api_base="https://failover-primary.test/v1",
+        ai_post_model="custom-failover-model",
+        ai_post_fallback_api_base="https://preferred-fallback.test/v1",
+        ai_post_fallback_model="custom-preferred-model",
     )
 
     funny_text = "刚点完外卖显示还有三分钟送达，我赶紧把睡衣换好，结果骑手发消息说刚出餐。"
-    sad_text = "有些消息打了一整屏又删掉，不是不想发，只是突然觉得好像没那么必要了。"
+    sad_text = "搬家那天翻出两张过期的电影票，票根上的字全褪白了，我还是夹回了书里。"
 
     funny_now = _sh(2026, 12, 23, 12, 0)
     sad_now = _sh(2026, 12, 24, 12, 0)
@@ -1778,10 +1798,10 @@ async def test_ai_poster_style_based_model_routing(
     )
     content_f, model_f = await poster_funny.generate(settings, now=funny_now)
     assert content_f == funny_text
-    assert model_f == "custom-funny-model"
-    assert calls_funny == ["funny-fallback.test"]
+    assert model_f == "custom-preferred-model"
+    assert calls_funny == ["preferred-fallback.test"]
 
-    # 2) Sad style prefers primary endpoint
+    # 2) Sad style also prefers fallback endpoint
     calls_sad: list[str] = []
 
     def handler_sad_ok(request: httpx.Request) -> httpx.Response:
@@ -1796,15 +1816,15 @@ async def test_ai_poster_style_based_model_routing(
     )
     content_s, model_s = await poster_sad.generate(settings, now=sad_now)
     assert content_s == sad_text
-    assert model_s == "custom-sad-model"
-    assert calls_sad == ["sad-primary.test"]
+    assert model_s == "custom-preferred-model"
+    assert calls_sad == ["preferred-fallback.test"]
 
     # 3) Funny style preferred (fallback) fails -> automatically fails over to primary
     calls_funny_failover: list[str] = []
 
     def handler_funny_failover(request: httpx.Request) -> httpx.Response:
         calls_funny_failover.append(request.url.host)
-        if request.url.host == "funny-fallback.test":
+        if request.url.host == "preferred-fallback.test":
             return httpx.Response(502, text="bad gateway")
         return httpx.Response(
             200,
@@ -1818,22 +1838,47 @@ async def test_ai_poster_style_based_model_routing(
     )
     content_fo, model_fo = await poster_funny_fo.generate(settings, now=funny_now)
     assert content_fo == funny_text
-    assert model_fo == "custom-sad-model"
-    assert calls_funny_failover == ["funny-fallback.test", "sad-primary.test"]
+    assert model_fo == "custom-failover-model"
+    assert calls_funny_failover == ["preferred-fallback.test", "failover-primary.test"]
 
-    # 4) Both fail on funny style -> tries fallback then primary, then raises RuntimeError
-    calls_both_fail: list[str] = []
+    # 4) Sad style preferred (fallback) fails -> automatically fails over to primary
+    calls_sad_failover: list[str] = []
 
-    def handler_both_fail(request: httpx.Request) -> httpx.Response:
-        calls_both_fail.append(request.url.host)
-        return httpx.Response(500, text="err")
+    def handler_sad_failover(request: httpx.Request) -> httpx.Response:
+        calls_sad_failover.append(request.url.host)
+        if request.url.host == "preferred-fallback.test":
+            return httpx.Response(502, text="bad gateway")
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": sad_text}}]},
+        )
 
-    poster_both_fail = AIPoster(
-        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_both_fail))
+    poster_sad_fo = AIPoster(
+        client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler_sad_failover)
+        )
     )
-    with pytest.raises(RuntimeError):
-        await poster_both_fail.generate(settings, now=funny_now)
-    assert calls_both_fail == ["funny-fallback.test", "sad-primary.test"]
+    content_s_fo, model_s_fo = await poster_sad_fo.generate(settings, now=sad_now)
+    assert content_s_fo == sad_text
+    assert model_s_fo == "custom-failover-model"
+    assert calls_sad_failover == ["preferred-fallback.test", "failover-primary.test"]
+
+    # 5) Both fail -> tries fallback then primary, then raises RuntimeError
+    for test_now in (funny_now, sad_now):
+        calls_both_fail: list[str] = []
+
+        def handler_both_fail(request: httpx.Request) -> httpx.Response:
+            calls_both_fail.append(request.url.host)
+            return httpx.Response(500, text="err")
+
+        poster_both_fail = AIPoster(
+            client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(handler_both_fail)
+            )
+        )
+        with pytest.raises(RuntimeError):
+            await poster_both_fail.generate(settings, now=test_now)
+        assert calls_both_fail == ["preferred-fallback.test", "failover-primary.test"]
 
 
 @pytest.mark.asyncio
@@ -1923,6 +1968,7 @@ class FakeAIPoster:
         recent_contents: list[str] | None = None,
         now: datetime | None = None,
         topic: str | None = None,
+        style: str | None = None,
     ) -> tuple[str, str]:
         self.calls += 1
         if self.error is not None:
