@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data")).resolve()
@@ -160,7 +160,13 @@ class BotSettings(BaseModel):
     win_check_interval_minutes: int = Field(default=30, ge=5, le=360)
     win_keywords: list[str] = Field(
         default_factory=lambda: [
-            "恭喜",
+            "中奖",
+            "恭喜你",
+            "恭喜中奖",
+            "已被抽中",
+            "微博抽奖平台",
+            "领奖",
+            "收货地址",
         ]
     )
 
@@ -171,6 +177,21 @@ class BotSettings(BaseModel):
             "PUSHDEER_ENDPOINT", "https://api2.pushdeer.com/message/push"
         )
     )
+
+    # AI original posting (API keys are read strictly from env vars, never stored here)
+    ai_post_enabled: bool = False
+    ai_post_min_per_day: int = Field(default=1, ge=1, le=5)
+    ai_post_max_per_day: int = Field(default=3, ge=1, le=5)
+    ai_post_api_base: str = "http://8.217.58.136:7863/v1"
+    ai_post_model: str = "global:deepseek-v4.1-flash"
+    ai_post_fallback_api_base: str = "https://api.siliconflow.cn/v1"
+    ai_post_fallback_model: str = "Qwen/Qwen2.5-7B-Instruct"
+
+    @model_validator(mode="after")
+    def _validate_ai_post_range(self) -> BotSettings:
+        if self.ai_post_min_per_day > self.ai_post_max_per_day:
+            raise ValueError("ai_post_min_per_day 不能大于 ai_post_max_per_day")
+        return self
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump()

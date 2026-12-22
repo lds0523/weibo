@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from app.config import BotSettings, TIMEZONE, now_shanghai
+from app.ai_poster import AIPoster
+from app.config import BotSettings, SHANGHAI_TZ, TIMEZONE, now_shanghai
 from app.database import Database
 from app.notifier import PushDeerNotifier
 from app.parser import (
@@ -39,18 +41,88 @@ def _in_active_hours(settings: BotSettings, hour: int) -> bool:
     return hour >= start or hour <= end
 
 
+AI_POST_MIN_PLAN_GAP_MINUTES = 120
+AI_POST_MIN_INTERVAL_MINUTES = 90
+AI_POST_MAX_DAILY_FAILURES = 3
+
+
+def plan_ai_posts_for_date(
+    target_date: date | datetime,
+    settings: BotSettings,
+) -> list[datetime]:
+    """Deterministically plan daily AI original post times within active hours (>=2h apart)."""
+    d = target_date.date() if isinstance(target_date, datetime) else target_date
+
+    min_n = max(1, min(5, int(settings.ai_post_min_per_day)))
+    max_n = max(min_n, min(5, int(settings.ai_post_max_per_day)))
+
+    seed_material = (
+        f"ai_post_plan:{d.isoformat()}:{min_n}:{max_n}:"
+        f"{settings.active_hour_start}:{settings.active_hour_end}"
+    )
+    seed_int = int(hashlib.sha256(seed_material.encode("utf-8")).hexdigest()[:16], 16)
+    rng = random.Random(seed_int)
+
+    target_count = rng.randint(min_n, max_n)
+
+    # Collect all valid minute offsets [0..1439] in the configured active hours
+    valid_minutes = [
+        h * 60 + m
+        for h in range(24)
+        if _in_active_hours(settings, h)
+        for m in range(60)
+    ]
+    if not valid_minutes:
+        return []
+
+    gap = AI_POST_MIN_PLAN_GAP_MINUTES
+    best_pick: list[int] = []
+
+    for _ in range(200):
+        pool = list(valid_minutes)
+        chosen: list[int] = []
+        while pool and len(chosen) < target_count:
+            m = rng.choice(pool)
+            chosen.append(m)
+            pool = [x for x in pool if abs(x - m) >= gap]
+        if len(chosen) == target_count:
+            best_pick = chosen
+            break
+        if len(chosen) > len(best_pick):
+            best_pick = chosen
+
+    # Deterministic greedy fallback if random attempts could not fit target_count
+    if len(best_pick) < target_count:
+        greedy: list[int] = []
+        for m in valid_minutes:
+            if not greedy or (m - greedy[-1]) >= gap:
+                greedy.append(m)
+                if len(greedy) == target_count:
+                    break
+        if len(greedy) > len(best_pick):
+            best_pick = greedy
+
+    best_pick.sort()
+    return [
+        datetime(d.year, d.month, d.day, m // 60, m % 60, tzinfo=SHANGHAI_TZ)
+        for m in best_pick
+    ]
+
+
 class BotScheduler:
-    """Coordinates lottery discovery/participation, win monitoring, and delayed unfollow."""
+    """Coordinates lottery discovery/participation, AI original posting, win monitoring, and delayed unfollow."""
 
     def __init__(
         self,
         db: Database,
         client: WeiboWebClient,
         notifier: PushDeerNotifier,
+        ai_poster: AIPoster | None = None,
     ) -> None:
         self.db = db
         self.client = client
         self.notifier = notifier
+        self.ai_poster = ai_poster or AIPoster()
         self.scheduler = AsyncIOScheduler(timezone=TIMEZONE)
 
         self._lottery_lock = asyncio.Lock()
@@ -88,6 +160,13 @@ class BotScheduler:
             self.run_unfollow_cleanup,
             trigger=IntervalTrigger(hours=6),
             id="unfollow_cleanup",
+            replace_existing=True,
+            kwargs={"force": False},
+        )
+        self.scheduler.add_job(
+            self.run_ai_post_cycle,
+            trigger=IntervalTrigger(minutes=10),
+            id="ai_post_cycle",
             replace_existing=True,
             kwargs={"force": False},
         )
@@ -688,4 +767,149 @@ class BotScheduler:
                 "status": "ok",
                 "unfollowed": done,
                 "message": f"本次清理自动关注 {done} 个",
+            }
+
+    async def run_ai_post_cycle(
+        self,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Check schedule and publish at most one AI-generated original Weibo post."""
+        if self._lottery_lock.locked():
+            return {"status": "busy", "message": "当前有抽奖扫描或发帖任务正在运行中"}
+
+        async with self._lottery_lock:
+            current_time = now or now_shanghai()
+            date_str = current_time.strftime("%Y-%m-%d")
+            settings = self.db.load_settings()
+            state = self.db.get_runtime_state()
+
+            if state.get("paused"):
+                return {
+                    "status": "paused",
+                    "message": f"任务处于暂停状态：{state.get('pause_reason') or '请先解除暂停'}",
+                }
+
+            if not force:
+                if not settings.ai_post_enabled:
+                    return {"status": "skipped", "message": "AI 原创微博功能未开启"}
+                if not _in_active_hours(settings, current_time.hour):
+                    return {"status": "skipped", "message": "当前不在设定的活跃时段内"}
+
+                today_failures = self.db.count_today_original_failures(date_str=date_str)
+                if today_failures >= AI_POST_MAX_DAILY_FAILURES:
+                    return {
+                        "status": "skipped",
+                        "message": f"今日原创发帖失败已达 {today_failures} 次，跳过自动发帖",
+                    }
+
+                plan = plan_ai_posts_for_date(current_time.date(), settings)
+                passed_count = sum(1 for t in plan if t <= current_time)
+                today_success = self.db.count_today_original_posts(
+                    status="success", date_str=date_str
+                )
+                if passed_count == 0 or today_success >= passed_count:
+                    return {"status": "skipped", "message": "未到下一条计划发帖时间"}
+
+                last_success_dt = self.db.get_last_original_post_time()
+                if last_success_dt is not None and (
+                    current_time - last_success_dt
+                ) < timedelta(minutes=AI_POST_MIN_INTERVAL_MINUTES):
+                    return {
+                        "status": "skipped",
+                        "message": f"距上一条原创成功不足 {AI_POST_MIN_INTERVAL_MINUTES} 分钟",
+                    }
+
+            if not settings.dry_run and not self.client.has_cookies():
+                self.db.add_log("WARN", "ai_post", "尚未登录微博，跳过本次原创发帖")
+                return {"status": "unauthenticated", "message": "请先扫码登录微博"}
+
+            recent_contents = self.db.list_recent_original_contents(limit=10)
+            try:
+                content, model_used = await self.ai_poster.generate(
+                    settings,
+                    recent_contents=recent_contents,
+                    now=current_time,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                self.db.record_original_post(
+                    content="",
+                    mid="",
+                    status="failed",
+                    error=err_msg,
+                    created_at=current_time.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+                self.db.add_log("WARN", "ai_post", f"AI 原创文案生成失败：{err_msg}")
+                return {"status": "failed", "message": f"AI 文案生成失败：{err_msg}"}
+
+            if settings.dry_run:
+                self.db.add_log(
+                    "INFO",
+                    "ai_post",
+                    f"[演练模式] AI 原创生成成功（{model_used}，未实际发布）：{content}",
+                )
+                return {
+                    "status": "dry_run",
+                    "content": content,
+                    "model": model_used,
+                    "message": f"[演练模式] 已生成原创微博（未实际发布）：{content}",
+                }
+
+            try:
+                mid = await self.client.post_original(content)
+            except SessionExpiredError as exc:
+                self.db.record_original_post(
+                    content=content,
+                    mid="",
+                    status="failed",
+                    error=str(exc),
+                    created_at=current_time.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+                await self._handle_critical_error(
+                    settings, is_session_expired=True, reason=str(exc)
+                )
+                return {"status": "paused", "message": str(exc)}
+            except RiskControlError as exc:
+                self.db.record_original_post(
+                    content=content,
+                    mid="",
+                    status="failed",
+                    error=str(exc),
+                    created_at=current_time.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+                await self._handle_critical_error(
+                    settings, is_session_expired=False, reason=str(exc)
+                )
+                return {"status": "paused", "message": str(exc)}
+            except Exception as exc:
+                err_msg = str(exc)
+                self.db.record_original_post(
+                    content=content,
+                    mid="",
+                    status="failed",
+                    error=err_msg,
+                    created_at=current_time.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+                self.db.add_log("WARN", "ai_post", f"发布原创微博失败：{err_msg}")
+                return {"status": "failed", "message": f"发布原创微博失败：{err_msg}"}
+
+            self.db.record_original_post(
+                content=content,
+                mid=mid,
+                status="success",
+                error="",
+                created_at=current_time.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            self.db.add_log(
+                "INFO",
+                "ai_post",
+                f"原创微博发布成功（{model_used}, mid={mid or '-'}）：{content}",
+            )
+            return {
+                "status": "ok",
+                "mid": mid,
+                "content": content,
+                "model": model_used,
+                "message": f"原创微博发布成功：{content}",
             }

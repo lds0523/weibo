@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
+from app.ai_poster import AIPoster, build_prompt, is_content_valid, sanitize_content
 from app.config import BotSettings, SHANGHAI_TZ
 from app.database import Database
 from app.notifier import PushDeerNotifier
@@ -23,7 +25,7 @@ from app.parser import (
     parse_weibo_time,
     requires_like,
 )
-from app.scheduler import BotScheduler
+from app.scheduler import BotScheduler, plan_ai_posts_for_date
 from app.weibo_client import RiskControlError, SessionExpiredError, WeiboWebClient
 
 
@@ -531,6 +533,9 @@ class FakeWeiboClient:
         self.liked_mids: list[str] = []
         self.reposted_mids: list[str] = []
         self.commented_mids: list[str] = []
+        self.original_posts: list[str] = []
+        self.post_original_error: Exception | None = None
+        self.post_original_mid: str = "orig_mid_001"
 
     def has_cookies(self) -> bool:
         return True
@@ -568,6 +573,12 @@ class FakeWeiboClient:
 
     async def comment_post(self, mid: str, comment: str) -> None:
         self.commented_mids.append(str(mid))
+
+    async def post_original(self, content: str) -> str:
+        if self.post_original_error is not None:
+            raise self.post_original_error
+        self.original_posts.append(content)
+        return self.post_original_mid
 
 
 @pytest.mark.asyncio
@@ -1401,3 +1412,490 @@ async def test_fetch_post_detail_parses_engagement_counts(
     assert missing.reposts_count == 0
     assert missing.comments_count == 0
     assert missing.attitudes_count == 0
+
+
+# ---------- AI Original Posting Tests ----------
+
+
+def test_ai_post_settings_defaults_validation_and_legacy_compat(tmp_path: Path):
+    settings = BotSettings()
+    assert settings.ai_post_enabled is False
+    assert settings.ai_post_min_per_day == 1
+    assert settings.ai_post_max_per_day == 3
+    assert settings.ai_post_api_base == "http://8.217.58.136:7863/v1"
+    assert settings.ai_post_model == "global:deepseek-v4.1-flash"
+    assert settings.ai_post_fallback_api_base == "https://api.siliconflow.cn/v1"
+    assert settings.ai_post_fallback_model == "Qwen/Qwen2.5-7B-Instruct"
+
+    # API keys must never be part of BotSettings
+    dumped = settings.to_dict()
+    assert not any("api_key" in k.lower() for k in dumped)
+
+    # Range and min <= max validation
+    with pytest.raises(ValidationError):
+        BotSettings(ai_post_min_per_day=4, ai_post_max_per_day=2)
+    with pytest.raises(ValidationError):
+        BotSettings(ai_post_min_per_day=0, ai_post_max_per_day=3)
+    with pytest.raises(ValidationError):
+        BotSettings(ai_post_min_per_day=1, ai_post_max_per_day=6)
+
+    # Legacy DB JSON missing new AI fields loads with defaults
+    db = Database(db_path=tmp_path / "legacy_ai.db")
+    db.set_kv("bot_settings", {"enabled": True})
+    loaded = db.load_settings()
+    assert loaded.ai_post_enabled is False
+    assert loaded.ai_post_min_per_day == 1
+    assert loaded.ai_post_max_per_day == 3
+
+
+def test_plan_ai_posts_for_date_deterministic_range_gap_and_active_hours():
+    settings = BotSettings(
+        active_hour_start=8,
+        active_hour_end=22,
+        ai_post_min_per_day=1,
+        ai_post_max_per_day=3,
+    )
+
+    # Deterministic across repeated calls
+    d = date(2026, 12, 23)
+    plan1 = plan_ai_posts_for_date(d, settings)
+    plan2 = plan_ai_posts_for_date(d, settings)
+    assert plan1 == plan2
+
+    # Check across 30 consecutive dates
+    for offset in range(30):
+        cur_date = date(2026, 12, 1) + timedelta(days=offset)
+        plan = plan_ai_posts_for_date(cur_date, settings)
+        assert settings.ai_post_min_per_day <= len(plan) <= settings.ai_post_max_per_day
+        assert plan == sorted(plan)
+        for dt in plan:
+            assert dt.date() == cur_date
+            assert dt.tzinfo == SHANGHAI_TZ
+            assert settings.active_hour_start <= dt.hour <= settings.active_hour_end
+        for prev, nxt in zip(plan, plan[1:]):
+            assert (nxt - prev) >= timedelta(hours=2)
+
+    # Wrap-around active hours (e.g. 22..6)
+    wrap_settings = BotSettings(
+        active_hour_start=22,
+        active_hour_end=6,
+        ai_post_min_per_day=2,
+        ai_post_max_per_day=3,
+    )
+    wrap_plan = plan_ai_posts_for_date(date(2026, 12, 23), wrap_settings)
+    assert 2 <= len(wrap_plan) <= 3
+    for dt in wrap_plan:
+        assert dt.hour >= 22 or dt.hour <= 6
+    for prev, nxt in zip(wrap_plan, wrap_plan[1:]):
+        assert (nxt - prev) >= timedelta(hours=2)
+
+
+def test_ai_poster_build_prompt_sanitize_and_validation():
+    ref = _sh(2026, 12, 23, 10, 30)  # Wednesday
+    msgs = build_prompt(
+        now=ref,
+        recent_contents=["昨晚下班顺路买了烤红薯，热乎乎的真香。"],
+        topic="美食",
+    )
+    assert len(msgs) == 2
+    assert msgs[0]["role"] == "system"
+    user_text = msgs[1]["content"]
+    assert "2026年12月23日 星期三" in user_text
+    assert "不要直接报日期" in user_text
+    assert "美食" in user_text
+    assert "烤红薯" in user_text
+
+    # sanitize_content removes quotes, markdown, code fences, excess spaces; keeps #topic#
+    raw = '```text\n> “**今天下班路上** 买了一杯热美式，   风有点凉但心情还不错 #日常#”\n```'
+    cleaned = sanitize_content(raw)
+    assert cleaned == "今天下班路上 买了一杯热美式， 风有点凉但心情还不错 #日常#"
+
+    ok, _ = is_content_valid(cleaned)
+    assert ok is True
+
+    # Length boundaries
+    ok_short, reason_short = is_content_valid("今天天气真好")
+    assert ok_short is False
+    assert "过短" in reason_short
+
+    ok_long, reason_long = is_content_valid("今" * 81)
+    assert ok_long is False
+    assert "过长" in reason_long
+
+    # Forbidden words, @mention, and >1 topic
+    for bad in [
+        "今天去吃火锅顺便参与了一个超级划算的抽奖活动真的太开心了",
+        "刚看到一个特别有意思的段子忍不住转发给大家一起乐呵一下",
+        "每天坚持晨跑五公里感觉精神好了很多欢迎大家关注我一起打卡",
+        "刚刚发现一家宝藏咖啡店菜单在这里 http://example.com 真的推荐",
+        "晚上和朋友去散步顺便 @小明 一起聊聊最近新出的电影和音乐",
+        "周末在家整理书架顺手泡了壶热茶 #读书# #生活记录# 感觉很放松",
+    ]:
+        valid, _ = is_content_valid(bad)
+        assert valid is False, f"Expected invalid: {bad}"
+
+
+@pytest.mark.asyncio
+async def test_ai_poster_primary_fallback_and_key_not_leaked(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    primary_secret = "sk-primary-secret-never-log"
+    fallback_secret = "sk-fallback-secret-never-log"
+    monkeypatch.setenv("AI_POST_API_KEY", primary_secret)
+    monkeypatch.setenv("AI_POST_FALLBACK_API_KEY", fallback_secret)
+
+    settings = BotSettings(
+        ai_post_api_base="https://primary.test/v1",
+        ai_post_model="primary-model",
+        ai_post_fallback_api_base="https://fallback.test/v1",
+        ai_post_fallback_model="fallback-model",
+    )
+
+    valid_primary = "傍晚下班路过街角面包店，刚出炉的黄油香气太治愈了，顺手买了一个带回家。"
+    valid_fallback = "今天晚风很舒服，吃完晚饭在小区慢走了半小时，听完两首老歌整个人放松不少。"
+
+    # Case 1: Primary succeeds
+    calls: list[str] = []
+
+    def handler_ok(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": f'"{valid_primary}"'}}]},
+        )
+
+    poster_ok = AIPoster(
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_ok))
+    )
+    content, model = await poster_ok.generate(settings, now=_sh(2026, 12, 23, 12, 0))
+    assert content == valid_primary
+    assert model == "primary-model"
+    assert calls == ["primary.test"]
+
+    # Case 2: Primary HTTP 500 -> fallback succeeds
+    calls2: list[str] = []
+
+    def handler_500(request: httpx.Request) -> httpx.Response:
+        calls2.append(request.url.host)
+        if request.url.host == "primary.test":
+            return httpx.Response(500, text="internal error")
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": valid_fallback}}]},
+        )
+
+    poster_500 = AIPoster(
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_500))
+    )
+    content2, model2 = await poster_500.generate(settings, now=_sh(2026, 12, 23, 12, 0))
+    assert content2 == valid_fallback
+    assert model2 == "fallback-model"
+    assert calls2 == ["primary.test", "fallback.test"]
+
+    # Case 3: Primary timeout -> fallback succeeds
+    def handler_timeout(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "primary.test":
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": valid_fallback}}]},
+        )
+
+    poster_timeout = AIPoster(
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_timeout))
+    )
+    content3, model3 = await poster_timeout.generate(settings, now=_sh(2026, 12, 23, 12, 0))
+    assert content3 == valid_fallback
+    assert model3 == "fallback-model"
+
+    # Case 4: Primary returns forbidden content -> fallback succeeds
+    def handler_invalid(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "primary.test":
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "快来转发抽奖赢大奖，关注我每天抽红包！"}}]},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": valid_fallback}}]},
+        )
+
+    poster_invalid = AIPoster(
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_invalid))
+    )
+    content4, model4 = await poster_invalid.generate(settings, now=_sh(2026, 12, 23, 12, 0))
+    assert content4 == valid_fallback
+    assert model4 == "fallback-model"
+
+    # Case 5: Both fail -> raises RuntimeError without leaking API keys
+    def handler_both_fail(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="service unavailable")
+
+    poster_fail = AIPoster(
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_both_fail))
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        await poster_fail.generate(settings, now=_sh(2026, 12, 23, 12, 0))
+    err_str = str(exc_info.value)
+    assert primary_secret not in err_str
+    assert fallback_secret not in err_str
+
+
+@pytest.mark.asyncio
+async def test_weibo_client_post_original_mock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    storage = tmp_path / "storage_state.json"
+    storage.write_text('{"cookies": [{"name": "SUB", "value": "valid_sub"}]}', encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/ajax/statuses/update"
+        body = request.content.decode("utf-8")
+        if "case_idstr" in body:
+            return httpx.Response(200, json={"ok": 1, "data": {"idstr": "5123456789"}})
+        if "case_id" in body:
+            return httpx.Response(200, json={"ok": 1, "data": {"id": 5987654321}})
+        if "case_empty" in body:
+            return httpx.Response(200, json={"ok": 1, "data": {}})
+        if "case_risk" in body:
+            return httpx.Response(200, json={"ok": 0, "msg": "发微博太快，请稍后再试"})
+        return httpx.Response(200, json={"ok": 0, "msg": "内容重复"})
+
+    client = WeiboWebClient(storage_path=storage)
+    monkeypatch.setattr(
+        client, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    assert await client.post_original("case_idstr") == "5123456789"
+    assert await client.post_original("case_id") == "5987654321"
+    assert await client.post_original("case_empty") == ""
+    with pytest.raises(RiskControlError):
+        await client.post_original("case_risk")
+    with pytest.raises(RuntimeError):
+        await client.post_original("case_err")
+
+
+def test_database_original_posts_crud_and_counts(tmp_path: Path):
+    db = Database(db_path=tmp_path / "orig.db")
+    db.record_original_post(
+        content="昨天的原创微博内容用于验证跨天隔离统计",
+        mid="m_yest",
+        status="success",
+        created_at="2026-12-22 15:00:00",
+    )
+    db.record_original_post(
+        content="今天第一条成功原创微博记录内容测试",
+        mid="m_today_1",
+        status="success",
+        created_at="2026-12-23 09:30:00",
+    )
+    db.record_original_post(
+        content="今天第二条成功原创微博记录内容测试",
+        mid="m_today_2",
+        status="success",
+        created_at="2026-12-23 14:15:00",
+    )
+    db.record_original_post(
+        content="",
+        mid="",
+        status="failed",
+        error="timeout",
+        created_at="2026-12-23 15:00:00",
+    )
+
+    assert db.count_today_original_posts(date_str="2026-12-23") == 2
+    assert db.count_today_original_failures(date_str="2026-12-23") == 1
+    assert db.count_today_original_posts(date_str="2026-12-22") == 1
+
+    recent = db.list_recent_original_contents(limit=2)
+    assert recent == [
+        "今天第二条成功原创微博记录内容测试",
+        "今天第一条成功原创微博记录内容测试",
+    ]
+    assert db.get_last_original_post_time() == _sh(2026, 12, 23, 14, 15, 0)
+
+
+class FakeAIPoster:
+    def __init__(self, text: str = "下午泡了杯热乌龙茶，窗外阳光斜斜照在桌角，难得偷得半刻清闲。") -> None:
+        self.text = text
+        self.calls: int = 0
+        self.error: Exception | None = None
+
+    async def generate(
+        self,
+        settings: BotSettings,
+        *,
+        recent_contents: list[str] | None = None,
+        now: datetime | None = None,
+        topic: str | None = None,
+    ) -> tuple[str, str]:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.text, settings.ai_post_model
+
+
+@pytest.mark.asyncio
+async def test_scheduler_ai_post_decisions_and_guards(tmp_path: Path):
+    db = Database(db_path=tmp_path / "ai_sched.db")
+    settings = BotSettings(
+        ai_post_enabled=True,
+        ai_post_min_per_day=2,
+        ai_post_max_per_day=3,
+        active_hour_start=8,
+        active_hour_end=22,
+        dry_run=False,
+    )
+    db.save_settings(settings)
+
+    target_day = date(2026, 12, 23)
+    plan = plan_ai_posts_for_date(target_day, settings)
+    assert len(plan) >= 2
+
+    client = FakeWeiboClient()
+    poster = FakeAIPoster()
+    scheduler = BotScheduler(
+        db=db,
+        client=client,  # type: ignore[arg-type]
+        notifier=PushDeerNotifier(),
+        ai_poster=poster,  # type: ignore[arg-type]
+    )
+
+    # 1) Before first planned time -> skipped
+    before_first = plan[0] - timedelta(minutes=1)
+    if before_first.hour < settings.active_hour_start:
+        before_first = _sh(2026, 12, 23, settings.active_hour_start, 0)
+    if before_first < plan[0]:
+        res_early = await scheduler.run_ai_post_cycle(force=False, now=before_first)
+        assert res_early["status"] == "skipped"
+        assert client.original_posts == []
+
+    # 2) Paused -> rejected both for scheduled and force=True
+    db.update_runtime_state(paused=True, pause_reason="风控暂停")
+    res_paused = await scheduler.run_ai_post_cycle(force=False, now=plan[0] + timedelta(minutes=5))
+    assert res_paused["status"] == "paused"
+    res_paused_force = await scheduler.run_ai_post_cycle(force=True, now=plan[0] + timedelta(minutes=5))
+    assert res_paused_force["status"] == "paused"
+    assert client.original_posts == []
+    db.update_runtime_state(paused=False, pause_reason="")
+
+    # 3) Dry-run -> generates & logs, does NOT call post_original, does NOT increment success count
+    settings.dry_run = True
+    db.save_settings(settings)
+    res_dry = await scheduler.run_ai_post_cycle(force=False, now=plan[0] + timedelta(minutes=5))
+    assert res_dry["status"] == "dry_run"
+    assert res_dry["content"] == poster.text
+    assert client.original_posts == []
+    assert db.count_today_original_posts(date_str="2026-12-23") == 0
+
+    # 4) Real run at plan[1] + 5m (even though 2 planned slots passed, posts at most 1)
+    settings.dry_run = False
+    db.save_settings(settings)
+    t_post1 = plan[1] + timedelta(minutes=5)
+    res_ok = await scheduler.run_ai_post_cycle(force=False, now=t_post1)
+    assert res_ok["status"] == "ok"
+    assert len(client.original_posts) == 1
+    assert db.count_today_original_posts(date_str="2026-12-23") == 1
+
+    # 5) Within 90 minutes of previous success -> skipped even though passed_count (2) > today_success (1)
+    res_gap = await scheduler.run_ai_post_cycle(
+        force=False, now=t_post1 + timedelta(minutes=30)
+    )
+    assert res_gap["status"] == "skipped"
+    assert "90" in res_gap["message"]
+    assert len(client.original_posts) == 1
+
+    # 6) 3 failures today -> skipped
+    for i in range(3):
+        db.record_original_post(
+            content="",
+            status="failed",
+            error=f"err_{i}",
+            created_at=f"2026-12-23 10:0{i}:00",
+        )
+    res_fail_cap = await scheduler.run_ai_post_cycle(
+        force=False, now=t_post1 + timedelta(minutes=100)
+    )
+    assert res_fail_cap["status"] == "skipped"
+    assert "失败" in res_fail_cap["message"]
+
+    # 7) RiskControlError during post_original -> pauses bot via _handle_critical_error
+    client.post_original_error = RiskControlError("触发风控限制")
+    res_risk = await scheduler.run_ai_post_cycle(force=True, now=t_post1 + timedelta(minutes=110))
+    assert res_risk["status"] == "paused"
+    assert db.get_runtime_state()["paused"] is True
+
+
+@pytest.mark.asyncio
+async def test_scheduler_ai_post_mutex_with_lottery_lock(tmp_path: Path):
+    db = Database(db_path=tmp_path / "ai_mutex.db")
+    db.save_settings(BotSettings(ai_post_enabled=True))
+    client = FakeWeiboClient()
+    poster = FakeAIPoster()
+    scheduler = BotScheduler(
+        db=db,
+        client=client,  # type: ignore[arg-type]
+        notifier=PushDeerNotifier(),
+        ai_poster=poster,  # type: ignore[arg-type]
+    )
+
+    async with scheduler._lottery_lock:
+        res = await scheduler.run_ai_post_cycle(force=True)
+        assert res["status"] == "busy"
+    assert poster.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_api_status_and_ai_post_now_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app import main as app_main
+
+    test_db = Database(db_path=tmp_path / "api_test.db")
+    test_db.save_settings(BotSettings(ai_post_enabled=True, dry_run=True))
+    fake_client = FakeWeiboClient()
+    fake_poster = FakeAIPoster(text="午后阳光正好，泡了一杯热茶听着歌，感觉整个人都慢下来了。")
+    test_scheduler = BotScheduler(
+        db=test_db,
+        client=fake_client,  # type: ignore[arg-type]
+        notifier=PushDeerNotifier(),
+        ai_poster=fake_poster,  # type: ignore[arg-type]
+    )
+
+    monkeypatch.setattr(app_main, "db", test_db)
+    monkeypatch.setattr(app_main, "weibo_client", fake_client)
+    monkeypatch.setattr(app_main, "bot_scheduler", test_scheduler)
+
+    token = app_main._session_token()
+    transport = httpx.ASGITransport(app=app_main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        # Unauthenticated request rejected
+        r_unauth = await ac.post("/api/control/ai-post-now")
+        assert r_unauth.status_code == 401
+
+        headers = {"X-Admin-Token": token}
+
+        # /api/status includes ai_post_today and ai_post_plan
+        r_status = await ac.get("/api/status", headers=headers)
+        assert r_status.status_code == 200
+        st_data = r_status.json()
+        assert st_data["ai_post_today"] == 0
+        assert isinstance(st_data["ai_post_plan"], list)
+        assert 1 <= len(st_data["ai_post_plan"]) <= 3
+
+        # /api/control/ai-post-now in dry_run generates content without publishing
+        r_dry = await ac.post("/api/control/ai-post-now", headers=headers)
+        assert r_dry.status_code == 200
+        dry_data = r_dry.json()
+        assert dry_data["ok"] is True
+        assert dry_data["status"] == "dry_run"
+        assert dry_data["content"] == fake_poster.text
+        assert fake_client.original_posts == []
+
+        # Paused state rejects manual trigger
+        test_db.update_runtime_state(paused=True, pause_reason="风控暂停")
+        r_paused = await ac.post("/api/control/ai-post-now", headers=headers)
+        assert r_paused.status_code == 200
+        paused_data = r_paused.json()
+        assert paused_data["ok"] is False
+        assert paused_data["status"] == "paused"

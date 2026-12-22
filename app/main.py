@@ -13,10 +13,10 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.auth_browser import QRLoginManager
-from app.config import ADMIN_PASSWORD, BotSettings
+from app.config import ADMIN_PASSWORD, BotSettings, now_shanghai
 from app.database import Database
 from app.notifier import PushDeerNotifier
-from app.scheduler import BotScheduler
+from app.scheduler import BotScheduler, plan_ai_posts_for_date
 from app.weibo_client import RiskControlError, SessionExpiredError, WeiboWebClient
 
 logging.basicConfig(
@@ -104,6 +104,7 @@ async def admin_logout(response: Response) -> dict[str, Any]:
 async def get_status() -> dict[str, Any]:
     settings = db.load_settings()
     runtime = db.get_runtime_state()
+    today_plan = plan_ai_posts_for_date(now_shanghai().date(), settings)
     return {
         "runtime": runtime,
         "enabled": settings.enabled,
@@ -113,6 +114,8 @@ async def get_status() -> dict[str, Any]:
         "today_participated": db.count_today_participated(),
         "daily_limit": settings.daily_limit,
         "active_auto_follows": db.count_active_auto_follows(),
+        "ai_post_today": db.count_today_original_posts(),
+        "ai_post_plan": [dt.strftime("%H:%M") for dt in today_plan],
         "qr": qr_manager.get_state(),
     }
 
@@ -196,6 +199,12 @@ async def trigger_win_check() -> dict[str, Any]:
 async def trigger_unfollow() -> dict[str, Any]:
     res = await bot_scheduler.run_unfollow_cleanup(force=True)
     return {"ok": res.get("status") == "ok", **res}
+
+
+@app.post("/api/control/ai-post-now", dependencies=[Depends(require_auth)])
+async def trigger_ai_post_now() -> dict[str, Any]:
+    res = await bot_scheduler.run_ai_post_cycle(force=True)
+    return {"ok": res.get("status") in ("ok", "dry_run"), **res}
 
 
 @app.post("/api/notify/test", dependencies=[Depends(require_auth)])

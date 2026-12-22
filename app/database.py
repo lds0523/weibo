@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
-from app.config import BotSettings, DB_PATH, now_shanghai
+from app.config import BotSettings, DB_PATH, SHANGHAI_TZ, now_shanghai
 
 
 def _now_str() -> str:
@@ -84,12 +84,23 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS original_posts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content TEXT NOT NULL,
+                    mid TEXT DEFAULT '',
+                    status TEXT NOT NULL,
+                    error TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_participated_created
                     ON participated_posts(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_follows_status_time
                     ON auto_follows(status, followed_at);
                 CREATE INDEX IF NOT EXISTS idx_logs_id
                     ON run_logs(id DESC);
+                CREATE INDEX IF NOT EXISTS idx_original_posts_created
+                    ON original_posts(created_at DESC);
                 """
             )
             # Safe schema migration for existing SQLite databases
@@ -377,3 +388,74 @@ class Database:
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ---------- Original Posts (AI) ----------
+
+    def record_original_post(
+        self,
+        *,
+        content: str,
+        mid: str = "",
+        status: str = "success",
+        error: str = "",
+        created_at: str | None = None,
+    ) -> int:
+        ts = created_at or _now_str()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO original_posts (content, mid, status, error, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (content[:500], str(mid or ""), status, error[:500], ts),
+            )
+            return int(cur.lastrowid or 0)
+
+    def count_today_original_posts(
+        self,
+        status: str = "success",
+        date_str: str | None = None,
+    ) -> int:
+        today_prefix = date_str or now_shanghai().strftime("%Y-%m-%d")
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM original_posts
+                WHERE status = ? AND created_at LIKE ?
+                """,
+                (status, f"{today_prefix}%"),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def list_recent_original_contents(self, limit: int = 10) -> list[str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT content FROM original_posts
+                WHERE status = 'success' AND content != ''
+                ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [str(r["content"]) for r in rows]
+
+    def count_today_original_failures(self, date_str: str | None = None) -> int:
+        return self.count_today_original_posts(status="failed", date_str=date_str)
+
+    def get_last_original_post_time(self) -> datetime | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT created_at FROM original_posts
+                WHERE status = 'success'
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """
+            ).fetchone()
+            if not row or not row["created_at"]:
+                return None
+            try:
+                return datetime.strptime(row["created_at"], "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=SHANGHAI_TZ
+                )
+            except ValueError:
+                return None

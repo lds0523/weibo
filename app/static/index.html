@@ -113,6 +113,7 @@
       </div>
       <div class="btn-row">
         <button class="btn" onclick="triggerRunNow()">立即扫描一次</button>
+        <button class="btn btn-sec" onclick="triggerAiPostNow()">立即发一条原创</button>
         <button class="btn btn-sec" onclick="triggerWinCheck()">检查中奖</button>
         <button id="resumeBtn" class="btn btn-warn hidden" onclick="resumeBot()">解除暂停</button>
         <button class="btn btn-sec" onclick="refreshAll()">刷新</button>
@@ -140,6 +141,10 @@
       <div class="card">
         <div class="stat-label">上次扫描时间</div>
         <div class="stat-val" style="font-size:15px;" id="statLastRun">-</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">今日 AI 原创 / 计划</div>
+        <div class="stat-val" style="font-size:15px;" id="statAiPost">0</div>
       </div>
     </div>
 
@@ -194,6 +199,24 @@
             <div class="switch-row"><input id="cfg_auto_unfollow" type="checkbox" /><label for="cfg_auto_unfollow" style="margin:0;color:var(--text);">自动延迟取关脚本关注的博主</label></div>
             <div class="switch-row"><input id="cfg_win_check" type="checkbox" /><label for="cfg_win_check" style="margin:0;color:var(--text);">启用中奖通知/私信定时监测</label></div>
           </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>AI 原创微博自动发布</h3>
+        <p style="color:var(--muted);font-size:13px;margin-top:0;">每天在活跃时段内按随机计划自动发布原创日常微博，避免主页全是抽奖转发。API Key 仅从服务端环境变量 <code>AI_POST_API_KEY</code> / <code>AI_POST_FALLBACK_API_KEY</code> 读取。</p>
+        <div class="switch-row" style="margin-bottom:12px;">
+          <input id="cfg_ai_post_enabled" type="checkbox" />
+          <label for="cfg_ai_post_enabled" style="margin:0;color:var(--text);">启用 AI 原创微博自动发布</label>
+        </div>
+        <div class="form-grid">
+          <div><label>每天最少条数（1-5）</label><input id="cfg_ai_post_min" type="number" min="1" max="5" /></div>
+          <div><label>每天最多条数（1-5）</label><input id="cfg_ai_post_max" type="number" min="1" max="5" /></div>
+          <div><label>主接口模型名</label><input id="cfg_ai_post_model" placeholder="global:deepseek-v4.1-flash" /></div>
+          <div><label>备用接口模型名</label><input id="cfg_ai_post_fallback_model" placeholder="Qwen/Qwen2.5-7B-Instruct" /></div>
+        </div>
+        <div style="margin-top:10px;" class="btn-row">
+          <button class="btn btn-sec" onclick="triggerAiPostNow()">立即发一条原创</button>
         </div>
       </div>
 
@@ -390,6 +413,8 @@
       document.getElementById('statToday').textContent = `${s.today_participated} / ${s.daily_limit}`;
       document.getElementById('statFollows').textContent = s.active_auto_follows;
       document.getElementById('statLastRun').textContent = rt.last_run_at || '暂无';
+      const aiPlan = Array.isArray(s.ai_post_plan) && s.ai_post_plan.length ? s.ai_post_plan.join(', ') : '无';
+      document.getElementById('statAiPost').textContent = `${s.ai_post_today ?? 0} 条（${aiPlan}）`;
 
       const banner = document.getElementById('pauseBanner');
       const resumeBtn = document.getElementById('resumeBtn');
@@ -480,6 +505,12 @@
       document.getElementById('cfg_do_like').checked = !!c.do_like;
       document.getElementById('cfg_auto_unfollow').checked = !!c.auto_unfollow_enabled;
       document.getElementById('cfg_win_check').checked = !!c.win_check_enabled;
+      document.getElementById('cfg_ai_post_enabled').checked = !!c.ai_post_enabled;
+
+      document.getElementById('cfg_ai_post_min').value = c.ai_post_min_per_day ?? 1;
+      document.getElementById('cfg_ai_post_max').value = c.ai_post_max_per_day ?? 3;
+      document.getElementById('cfg_ai_post_model').value = c.ai_post_model || 'global:deepseek-v4.1-flash';
+      document.getElementById('cfg_ai_post_fallback_model').value = c.ai_post_fallback_model || 'Qwen/Qwen2.5-7B-Instruct';
 
       document.getElementById('cfg_pushdeer_key').value = c.pushdeer_key || '';
       document.getElementById('cfg_pushdeer_endpoint').value = c.pushdeer_endpoint || '';
@@ -516,6 +547,11 @@
         do_like: document.getElementById('cfg_do_like').checked,
         auto_unfollow_enabled: document.getElementById('cfg_auto_unfollow').checked,
         win_check_enabled: document.getElementById('cfg_win_check').checked,
+        ai_post_enabled: document.getElementById('cfg_ai_post_enabled').checked,
+        ai_post_min_per_day: Number(document.getElementById('cfg_ai_post_min').value) || 1,
+        ai_post_max_per_day: Number(document.getElementById('cfg_ai_post_max').value) || 3,
+        ai_post_model: document.getElementById('cfg_ai_post_model').value.trim() || 'global:deepseek-v4.1-flash',
+        ai_post_fallback_model: document.getElementById('cfg_ai_post_fallback_model').value.trim() || 'Qwen/Qwen2.5-7B-Instruct',
         pushdeer_key: document.getElementById('cfg_pushdeer_key').value.trim(),
         pushdeer_endpoint: document.getElementById('cfg_pushdeer_endpoint').value.trim() || 'https://api2.pushdeer.com/message/push',
         search_interval_minutes: Number(document.getElementById('cfg_interval').value) || 30,
@@ -559,6 +595,15 @@
       try {
         const res = await api('/api/control/run-now', { method: 'POST' });
         toast(res.message);
+        await loadStatus();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function triggerAiPostNow() {
+      toast('正在生成并发布原创微博...');
+      try {
+        const res = await api('/api/control/ai-post-now', { method: 'POST' });
+        toast(res.message || (res.ok ? '操作成功' : '操作失败'));
         await loadStatus();
       } catch (e) { toast(e.message); }
     }

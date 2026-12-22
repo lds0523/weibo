@@ -443,6 +443,29 @@ class WeiboWebClient:
                 return None
             return parse_draw_time_from_lottery_page(resp.text)
 
+    async def post_original(self, content: str) -> str:
+        """Publish an original Weibo post and return its mid (or empty string if unavailable)."""
+        async with self._client() as client:
+            resp = await client.post(
+                "https://weibo.com/ajax/statuses/update",
+                data={
+                    "content": content,
+                    "visible": "0",
+                    "pic_id": "",
+                    "share_id": "",
+                },
+            )
+            self._inspect_response(resp)
+            data = resp.json()
+            self._inspect_response(resp, data)
+            if data.get("ok") != 1:
+                raise RuntimeError(f"发微博失败: {data.get('msg') or data}")
+            payload_data = data.get("data") or {}
+            if isinstance(payload_data, dict):
+                mid = payload_data.get("idstr") or payload_data.get("id") or ""
+                return str(mid) if mid else ""
+            return ""
+
     async def repost_post(self, mid: str, comment: str) -> None:
         """Repost a Weibo post."""
         async with self._client() as client:
