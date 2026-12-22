@@ -9,7 +9,19 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from app.ai_poster import AIPoster, build_prompt, is_content_valid, sanitize_content
+from app.ai_poster import (
+    AIPoster,
+    STYLE_FUNNY,
+    STYLE_SAD,
+    STYLE_TOPICS,
+    STYLES,
+    build_prompt,
+    get_time_period,
+    is_content_valid,
+    pick_style,
+    pick_topic,
+    sanitize_content,
+)
 from app.config import BotSettings, SHANGHAI_TZ
 from app.database import Database
 from app.notifier import PushDeerNotifier
@@ -1488,6 +1500,83 @@ def test_plan_ai_posts_for_date_deterministic_range_gap_and_active_hours():
         assert dt.hour >= 22 or dt.hour <= 6
     for prev, nxt in zip(wrap_plan, wrap_plan[1:]):
         assert (nxt - prev) >= timedelta(hours=2)
+
+
+def test_ai_poster_style_rotation_time_period_and_safety():
+    day1 = _sh(2026, 12, 23, 10, 30)
+    day2 = _sh(2026, 12, 24, 10, 30)
+
+    # 1) Style rotation alternates deterministically so adjacent posts differ
+    styles_same_day = [pick_style(day1, recent_count=i) for i in range(6)]
+    assert set(styles_same_day) == set(STYLES)
+    for prev, nxt in zip(styles_same_day, styles_same_day[1:]):
+        assert prev != nxt
+
+    # Adjacent days with the same recent_count also alternate
+    assert pick_style(day1, recent_count=0) != pick_style(day2, recent_count=0)
+
+    # Topics match the chosen style and rotate across multiple posts
+    sad_topics = {
+        pick_topic(day1, recent_count=i, style=STYLE_SAD)
+        for i in range(0, 12, 2)
+    }
+    funny_topics = {
+        pick_topic(day1, recent_count=i, style=STYLE_FUNNY)
+        for i in range(1, 12, 2)
+    }
+    assert sad_topics.issubset(set(STYLE_TOPICS[STYLE_SAD]))
+    assert funny_topics.issubset(set(STYLE_TOPICS[STYLE_FUNNY]))
+    assert len(sad_topics) >= 3
+    assert len(funny_topics) >= 3
+
+    # 2) Time period covers all 8 Beijing time periods and converts non-Beijing timezones
+    expected_periods = [
+        (2, "凌晨"),
+        (7, "早上"),
+        (10, "上午"),
+        (12, "中午"),
+        (15, "下午"),
+        (18, "傍晚"),
+        (20, "晚上"),
+        (23, "深夜"),
+    ]
+    for hour, label in expected_periods:
+        assert get_time_period(_sh(2026, 12, 23, hour, 15)) == label
+
+    # UTC 00:30 == Beijing 08:30 -> 早上; Tokyo (+09:00) 23:30 == Beijing 22:30 -> 深夜
+    assert get_time_period(datetime(2026, 12, 23, 0, 30, tzinfo=timezone.utc)) == "早上"
+    tokyo_tz = timezone(timedelta(hours=9))
+    assert get_time_period(datetime(2026, 12, 23, 23, 30, tzinfo=tokyo_tz)) == "深夜"
+
+    # 3) Prompts include style instructions, time period, anti-mismatch & no exact clock time
+    sad_msgs = build_prompt(now=_sh(2026, 12, 23, 23, 10), style=STYLE_SAD)
+    sad_sys = sad_msgs[0]["content"]
+    sad_user = sad_msgs[1]["content"]
+    assert STYLE_SAD in sad_sys
+    assert STYLE_SAD in sad_user
+    assert "深夜" in sad_user
+    assert "不要直接报几点" in sad_user
+    assert "早上说晚安" in sad_user
+    assert "晚上说早安" in sad_user
+    # Safety boundary for sad style (no self-harm / suicide, restrained sadness)
+    assert "自残" in sad_user and "自杀" in sad_user
+    assert "伤感但克制" in sad_user
+    assert "自残" in sad_sys
+
+    funny_msgs = build_prompt(now=_sh(2026, 12, 23, 8, 20), style=STYLE_FUNNY)
+    funny_sys = funny_msgs[0]["content"]
+    funny_user = funny_msgs[1]["content"]
+    assert STYLE_FUNNY in funny_sys
+    assert STYLE_FUNNY in funny_user
+    assert "早上" in funny_user
+    assert "段子" in funny_user
+    assert "反转" in funny_user
+    assert "不要直接报几点" in funny_user
+
+    # Adjacent recent_contents lengths produce different styles in build_prompt
+    m0 = build_prompt(now=day1, recent_contents=[])
+    m1 = build_prompt(now=day1, recent_contents=["上一条微博内容"])
+    assert (STYLE_SAD in m0[1]["content"]) != (STYLE_SAD in m1[1]["content"])
 
 
 def test_ai_poster_build_prompt_sanitize_and_validation():

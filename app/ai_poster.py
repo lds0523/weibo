@@ -8,18 +8,44 @@ from typing import Any, Callable
 
 import httpx
 
-from app.config import BotSettings, now_shanghai
+from app.config import BotSettings, SHANGHAI_TZ, now_shanghai
 
 logger = logging.getLogger(__name__)
 
-TOPICS: tuple[str, ...] = (
-    "天气季节",
-    "美食",
-    "运动",
-    "读书电影音乐",
-    "科技日常",
-    "心情随笔",
-    "城市生活",
+STYLE_SAD = "伤痛文案"
+STYLE_FUNNY = "搞笑文案"
+STYLES: tuple[str, ...] = (STYLE_SAD, STYLE_FUNNY)
+
+STYLE_TOPICS: dict[str, tuple[str, ...]] = {
+    STYLE_SAD: (
+        "感情遗憾",
+        "青春回忆",
+        "城市夜晚",
+        "错过与告别",
+        "孤独心事",
+        "人际渐远",
+    ),
+    STYLE_FUNNY: (
+        "打工人日常",
+        "干饭与外卖",
+        "减肥与熬夜",
+        "手机与社死",
+        "天气吐槽",
+        "生活反转",
+    ),
+}
+
+TOPICS: tuple[str, ...] = STYLE_TOPICS[STYLE_SAD] + STYLE_TOPICS[STYLE_FUNNY]
+
+TIME_PERIODS: tuple[tuple[int, int, str], ...] = (
+    (0, 5, "凌晨"),
+    (5, 9, "早上"),
+    (9, 11, "上午"),
+    (11, 14, "中午"),
+    (14, 17, "下午"),
+    (17, 19, "傍晚"),
+    (19, 22, "晚上"),
+    (22, 24, "深夜"),
 )
 
 WEEKDAY_CN: tuple[str, ...] = (
@@ -57,39 +83,100 @@ _QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
-def pick_topic(now: datetime | None = None, recent_count: int = 0) -> str:
-    """Deterministically rotate through daily topics."""
-    dt = now or now_shanghai()
-    idx = (dt.toordinal() + max(0, recent_count)) % len(TOPICS)
-    return TOPICS[idx]
+def _to_shanghai(now: datetime | None = None) -> datetime:
+    """Normalize a datetime to Asia/Shanghai (Beijing time)."""
+    if now is None:
+        return now_shanghai()
+    if now.tzinfo is None:
+        return now.replace(tzinfo=SHANGHAI_TZ)
+    return now.astimezone(SHANGHAI_TZ)
+
+
+def get_time_period(now: datetime | None = None) -> str:
+    """Return Chinese time-of-day label based on Asia/Shanghai hour."""
+    dt = _to_shanghai(now)
+    hour = dt.hour
+    for start, end, label in TIME_PERIODS:
+        if start <= hour < end:
+            return label
+    return "深夜"
+
+
+def pick_style(now: datetime | None = None, recent_count: int = 0) -> str:
+    """Deterministically alternate between copywriting styles by date and recent post count."""
+    dt = _to_shanghai(now)
+    idx = (dt.toordinal() + max(0, recent_count)) % len(STYLES)
+    return STYLES[idx]
+
+
+def pick_topic(
+    now: datetime | None = None,
+    recent_count: int = 0,
+    style: str | None = None,
+) -> str:
+    """Deterministically rotate through daily topics tailored to the chosen style."""
+    dt = _to_shanghai(now)
+    chosen_style = (style or "").strip() or pick_style(dt, recent_count)
+    topics = STYLE_TOPICS.get(chosen_style, TOPICS)
+    step = (dt.toordinal() + max(0, recent_count)) // len(STYLES)
+    return topics[step % len(topics)]
 
 
 def build_prompt(
     now: datetime | None = None,
     recent_contents: list[str] | None = None,
     topic: str | None = None,
+    style: str | None = None,
 ) -> list[dict[str, str]]:
     """Build OpenAI-compatible chat messages for generating one original daily Weibo post."""
-    dt = now or now_shanghai()
+    dt = _to_shanghai(now)
     recent = [c.strip() for c in (recent_contents or []) if c and c.strip()][:10]
-    chosen_topic = (topic or "").strip() or pick_topic(dt, len(recent))
+    chosen_style = (style or "").strip() or pick_style(dt, len(recent))
+    if chosen_style not in STYLE_TOPICS:
+        chosen_style = pick_style(dt, len(recent))
+    chosen_topic = (topic or "").strip() or pick_topic(dt, len(recent), style=chosen_style)
     weekday_str = WEEKDAY_CN[dt.weekday()]
     date_context = f"{dt.year}年{dt.month}月{dt.day}日 {weekday_str}"
+    time_period = get_time_period(dt)
 
-    system_msg = (
-        "你是一个普通中文微博用户，擅长写自然、松弛、有生活气息的日常原创微博。"
-        "你只输出一条可直接发布的微博正文，不要输出解释、前缀、序号、引号或 Markdown 格式。"
-    )
+    if chosen_style == STYLE_SAD:
+        system_msg = (
+            "你是一个普通中文微博用户，本次需要写一条【伤痛文案】风格的原创微博。"
+            "口吻偏向伤感、emo、遗憾、错过、深夜emo文学，但保持伤感但克制，"
+            "严禁低俗、严禁自残自杀相关内容、不要丧到极端。"
+            "不要写成文艺小清新、治愈系或岁月静好日常风。"
+            "你只输出一条可直接发布的微博正文，不要输出解释、前缀、序号、引号或 Markdown 格式。"
+        )
+        style_guidance = (
+            "本次风格要求：【伤痛文案】——伤感、emo、遗憾、错过、深夜emo文学口吻，情绪克制有共鸣；"
+            "安全边界：严禁低俗内容、严禁任何自残/自杀/轻生相关表达、不要丧到极端或宣扬绝望，控制在「伤感但克制」；"
+            "禁止写成文艺治愈日常风（如听黑胶喝咖啡好治愈这类）。"
+        )
+    else:
+        system_msg = (
+            "你是一个普通中文微博用户，本次需要写一条【搞笑文案】风格的原创微博。"
+            "口吻偏向搞笑段子、自嘲、打工人/生活吐槽、反转梗，口语化，像随手发的段子。"
+            "不要写成文艺小清新、治愈系或岁月静好日常风。"
+            "你只输出一条可直接发布的微博正文，不要输出解释、前缀、序号、引号或 Markdown 格式。"
+        )
+        style_guidance = (
+            "本次风格要求：【搞笑文案】——搞笑段子、自嘲、打工人/生活吐槽、反转梗，口语化自然，像随手发的段子；"
+            "轻松有梗、不要说教或低俗擦边；"
+            "禁止写成文艺治愈日常风（如听黑胶喝咖啡好治愈这类）。"
+        )
 
+    style_topic_pool = "/".join(STYLE_TOPICS[chosen_style])
     user_lines = [
-        f"今天背景参考：{date_context}（仅用于把握季节与工作日/周末氛围，正文中不要直接报日期或星期几）。",
-        f"本次主题方向：{chosen_topic}（可在天气季节/美食/运动/读书电影音乐/科技日常/心情随笔/城市生活体系下自然发挥）。",
+        f"今天背景参考：{date_context}，当前时段：{time_period}（仅用于把握季节、工作日/周末与时段氛围；正文中不要直接报日期、星期几或具体几点）。",
+        style_guidance,
+        f"本次主题方向：{chosen_topic}（服务于当前风格，可在{style_topic_pool}等方向下自然发挥）。",
         "写作要求：",
-        "1. 中文日常口吻，真实自然，字数严格控制在 20 到 80 字之间。",
-        "2. 禁止出现抽奖、转发、关注我、广告推广、任何网址链接（http/t.cn等）以及 @他人。",
-        "3. 不要堆砌话题，不带话题或最多带 1 个自然相关的 #话题#。",
-        "4. 禁止政治敏感内容，不要虚构具体行程、航班或具体打卡地点。",
-        "5. 只输出最终微博正文，不要加引号或 Markdown 符号。",
+        f"1. 内容与情绪须与当前时段（{time_period}）相符，禁止早上说晚安、晚上说早安、白天写深夜等时段错位表达，正文中不要直接报几点。",
+        "2. 中文口语自然，字数严格控制在 20 到 80 字之间。",
+        "3. 禁止出现抽奖、转发、关注我、广告推广、任何网址链接（http/t.cn等）以及 @他人。",
+        "4. 不要堆砌话题，不带话题或最多带 1 个自然相关的 #话题#。",
+        "5. 禁止政治敏感内容，不要虚构具体行程、航班或具体打卡地点。",
+        "6. 只输出最终微博正文，不要加引号或 Markdown 符号。",
     ]
 
     if recent:
