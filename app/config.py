@@ -160,13 +160,7 @@ class BotSettings(BaseModel):
     win_check_interval_minutes: int = Field(default=30, ge=5, le=360)
     win_keywords: list[str] = Field(
         default_factory=lambda: [
-            "中奖",
-            "恭喜你",
-            "恭喜中奖",
-            "已被抽中",
-            "微博抽奖平台",
-            "领奖",
-            "收货地址",
+            "恭喜",
         ]
     )
 
